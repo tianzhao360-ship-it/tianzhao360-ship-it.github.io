@@ -95,8 +95,8 @@
 
         <div class="journey-bar">
           <div class="journey-head">
-            <span id="journeyLabel">坚持一个月之约（中途歇息不清零）</span>
-            <span class="journey-count" id="journeyCount">0 / 30 天</span>
+            <span id="journeyLabel">累计自律打卡（中途歇息不清零）</span>
+            <span class="journey-count" id="journeyCount">已坚持 0 天</span>
           </div>
           <div class="progress-track">
             <div class="progress-fill" id="journeyFill"></div>
@@ -139,14 +139,6 @@
           <div class="stat-val" id="statTotal">0</div>
           <div class="stat-label">累计点亮次</div>
         </div>
-      </div>
-
-      <div class="milestone-teaser">
-        <div>
-          <h3 id="milestoneTeaserTitle">满月神秘惊喜 · 待解锁</h3>
-          <p id="milestoneTeaserDesc">累计打卡满 30 天即可开启</p>
-        </div>
-        <button type="button" class="pill-btn" id="milestoneReplayBtn" style="display:none">重温惊喜</button>
       </div>
 
       <div class="panel-card">
@@ -219,13 +211,11 @@
         <div class="preview-btns">
           <button type="button" class="pill-btn" id="previewNextFxBtn">轮播赏析 16 套特效</button>
           <button type="button" class="pill-btn" id="previewRecapBtn">预览昨日总结晨报</button>
-          <button type="button" class="pill-btn" id="previewMilestoneBtn">预览满月全屏惊喜</button>
-          <button type="button" class="pill-btn secondary" id="previewFill29Btn">模拟已坚持 29 天</button>
           <button type="button" class="pill-btn secondary" id="previewResetBtn">恢复空白状态</button>
         </div>
       </div>
 
-      <div class="version-stamp" id="versionStamp">小悦同志专属打卡 · v2.1.0</div>
+      <div class="version-stamp" id="versionStamp">小悦同志专属打卡 · v2.2.0</div>
     </section>
   </main>
 
@@ -320,17 +310,6 @@
         <button type="button" class="pill-btn secondary" id="recapMakeupBtn">补记昨天</button>
         <button type="button" class="pill-btn" id="recapStartBtn">收下鼓励，开启今天</button>
       </div>
-    </div>
-  </div>
-
-  <!-- 满 30 天专属全屏高光惊喜 + 30 天闪光成绩单 -->
-  <div class="milestone-overlay" id="milestoneOverlay" role="dialog" aria-modal="true" aria-labelledby="milestoneHeadline">
-    <div class="milestone-card">
-      <span class="milestone-badge" id="milestoneBadge">✦ 第 30 天 · 约定达成 ✦</span>
-      <h2 class="milestone-headline" id="milestoneHeadline"></h2>
-      <p class="milestone-subtext" id="milestoneSubtext"></p>
-      <div class="report-grid" id="milestoneReportGrid"></div>
-      <button type="button" class="milestone-cta" id="milestoneCta">收下这份约定</button>
     </div>
   </div>
 

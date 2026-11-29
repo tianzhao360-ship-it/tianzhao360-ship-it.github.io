@@ -1,4 +1,4 @@
-/* 小悦同志专属打卡 v2.0 核心逻辑：16 套不重样动效洗牌 + 没做到温柔安慰 + 昨日补卡 + 体态呼吸计时器 + 满月 30 天成绩单 */
+/* 小悦同志专属打卡 v2.2 核心逻辑：16 套不重样动效洗牌 + 没做到温柔安慰 + 昨日补卡 + 体态呼吸计时器 + 次日总结晨报 */
 (function () {
   const DATA = window.XIAOYUE_DATA;
   const FX = window.XIAOYUE_FX;
@@ -108,9 +108,7 @@
       firstOpenDate: today,
       lastOpenedDate: today,
       lastRecapDate: null,
-      settings: { sound: true, fxLevel: 'rich' },
-      milestoneShown: false,
-      milestoneUnlockedAt: null
+      settings: { sound: true, fxLevel: 'rich' }
     };
   }
 
@@ -311,53 +309,6 @@
   });
 
   /* =========================================================
-     满 30 天全屏高光惊喜 + 30 天闪光成绩单
-     ========================================================= */
-  const milestoneOverlay = document.getElementById('milestoneOverlay');
-
-  function openMilestoneOverlay() {
-    document.getElementById('milestoneBadge').textContent = `✦ ${DATA.MILESTONE.badge} ✦`;
-    document.getElementById('milestoneHeadline').textContent = DATA.MILESTONE.headline;
-    document.getElementById('milestoneSubtext').textContent = DATA.MILESTONE.subtext;
-    document.getElementById('milestoneCta').textContent = DATA.MILESTONE.cta;
-
-    const vfxDays = getTaskTotalDays('vfx');
-    const aepsCount = getTaskTotalDays('aeps');
-    const postureHours = (getTaskTotalDays('posture') * 0.5).toFixed(1).replace(/\.0$/, '');
-    const dietDays = getTaskTotalDays('diet30');
-
-    document.getElementById('milestoneReportGrid').innerHTML = `
-      <div class="report-item">
-        <div class="report-num">${vfxDays} 个</div>
-        <div class="report-label">解锁特效技能</div>
-      </div>
-      <div class="report-item">
-        <div class="report-num">${aepsCount} 件</div>
-        <div class="report-label">AE+PS 大作品</div>
-      </div>
-      <div class="report-item">
-        <div class="report-num">${postureHours} 小时</div>
-        <div class="report-label">优雅体态修炼</div>
-      </div>
-      <div class="report-item">
-        <div class="report-num">${dietDays} 天</div>
-        <div class="report-label">清淡饮食坚持</div>
-      </div>
-    `;
-
-    milestoneOverlay.classList.add('is-open');
-    FX.startGrandCelebration();
-    if (state.settings.sound) FX.playChime('milestone');
-  }
-
-  function closeMilestoneOverlay() {
-    milestoneOverlay.classList.remove('is-open');
-    FX.stopGrandCelebration();
-  }
-
-  document.getElementById('milestoneCta').addEventListener('click', closeMilestoneOverlay);
-
-  /* =========================================================
      跨天自动更新 + 次日「昨日打卡总结与鼓励晨报」
      ========================================================= */
   const recapSheet = document.getElementById('recapSheet');
@@ -436,13 +387,13 @@
       badgeEl.textContent = '昨日闪光晨报';
       titleEl.textContent = '新的一天已自动更新，昨天超棒！';
       scoreNumEl.textContent = `${doneTasks.length} 项`;
-      scoreMetaEl.textContent = `昨天完成 ${doneTasks.length} 项打卡，当前累计坚持 ${getActiveDayCount()} / ${DATA.MILESTONE_DAYS} 天`;
+      scoreMetaEl.textContent = `昨天完成 ${doneTasks.length} 项打卡，当前累计坚持 ${getActiveDayCount()} 天`;
     } else if (doneTasks.length >= 3) {
       tier = 'good';
       badgeEl.textContent = '昨日小总结';
       titleEl.textContent = '新的一天已自动更新，稳稳在进步';
       scoreNumEl.textContent = `${doneTasks.length} 项`;
-      scoreMetaEl.textContent = `昨天点亮了 ${doneTasks.length} 项${restTasks.length ? `，温柔歇息 ${restTasks.length} 项` : ''}，累计 ${getActiveDayCount()} / ${DATA.MILESTONE_DAYS} 天`;
+      scoreMetaEl.textContent = `昨天点亮了 ${doneTasks.length} 项${restTasks.length ? `，温柔歇息 ${restTasks.length} 项` : ''}，累计坚持 ${getActiveDayCount()} 天`;
     } else if (doneTasks.length >= 1) {
       tier = 'light';
       badgeEl.textContent = '昨日星火晨报';
@@ -501,9 +452,7 @@
       state.lastRecapDate = tKey;
       // 延迟等待开屏封面收起后再温柔呈现昨日晨报
       setTimeout(() => {
-        if (!milestoneOverlay.classList.contains('is-open')) {
-          openDailyRecap(false);
-        }
+        openDailyRecap(false);
         state.lastOpenedDate = tKey;
         saveState();
       }, 1350);
@@ -579,14 +528,6 @@
     state.records[dKey][task.id] = 1;
     const quote = drawDailyQuote(task.id, dKey);
     const fxItem = drawNextFx();
-    const activeDays = getActiveDayCount();
-    let shouldTriggerMilestone = false;
-
-    if (activeDays >= DATA.MILESTONE_DAYS && !state.milestoneShown) {
-      state.milestoneShown = true;
-      state.milestoneUnlockedAt = dKey;
-      shouldTriggerMilestone = true;
-    }
 
     saveState();
     renderAll();
@@ -613,10 +554,6 @@
         ? ` · 本周 ${Math.min(getWeekCount(task.id, activeDateObj()), task.target)}/${task.target}`
         : '';
     showToast(`${task.title}${weekNote}`, quote, { fxLabel: fxItem.label, duration: 5000 });
-
-    if (shouldTriggerMilestone) {
-      setTimeout(openMilestoneOverlay, 1100);
-    }
   }
 
   /* 没做到 / 歇歇 轻选弹窗 */
@@ -842,11 +779,10 @@
     }
 
     const activeDays = getActiveDayCount();
-    const clamped = Math.min(activeDays, DATA.MILESTONE_DAYS);
-    const journeyPct = Math.round((clamped / DATA.MILESTONE_DAYS) * 100);
-    document.getElementById('journeyLabel').textContent =
-      activeDays >= DATA.MILESTONE_DAYS ? '30 天之约 · 已达成' : '坚持一个月之约（中途歇息不清零）';
-    document.getElementById('journeyCount').textContent = `${clamped} / ${DATA.MILESTONE_DAYS} 天`;
+    const cycleMod = activeDays === 0 ? 0 : ((activeDays - 1) % 30) + 1;
+    const journeyPct = activeDays === 0 ? 0 : Math.round((cycleMod / 30) * 100);
+    document.getElementById('journeyLabel').textContent = '累计自律打卡（中途歇息不清零）';
+    document.getElementById('journeyCount').textContent = `已坚持 ${activeDays} 天`;
     document.getElementById('journeyFill').style.width = `${journeyPct}%`;
 
     const allBanner = document.getElementById('allDoneBanner');
@@ -982,20 +918,6 @@
     document.getElementById('statStreak').textContent = getCurrentStreak();
     document.getElementById('statTotal').textContent = getTotalCheckins();
 
-    const teaserTitle = document.getElementById('milestoneTeaserTitle');
-    const teaserDesc = document.getElementById('milestoneTeaserDesc');
-    const teaserBtn = document.getElementById('milestoneReplayBtn');
-    if (activeDays >= DATA.MILESTONE_DAYS) {
-      teaserTitle.textContent = '30 天满月约定已解锁';
-      teaserDesc.textContent = '你真的做到了！随时可以再次点开专属惊喜与成绩单。';
-      teaserBtn.style.display = 'inline-block';
-    } else {
-      const remain = DATA.MILESTONE_DAYS - activeDays;
-      teaserTitle.textContent = '满月神秘惊喜 · 待解锁';
-      teaserDesc.textContent = `再累计打卡 ${remain} 天，整个屏幕会为你亮起特别的话。`;
-      teaserBtn.style.display = 'none';
-    }
-
     document.getElementById('calTitle').textContent = `${viewYear} 年 ${viewMonth + 1} 月`;
     const grid = document.getElementById('calGrid');
     grid.innerHTML = '';
@@ -1110,8 +1032,6 @@
     renderHistory();
   });
 
-  document.getElementById('milestoneReplayBtn').addEventListener('click', openMilestoneOverlay);
-
   document.getElementById('soundSwitch').addEventListener('click', () => {
     state.settings.sound = !state.settings.sound;
     saveState();
@@ -1173,7 +1093,7 @@
       const drawer = document.getElementById('previewDrawer');
       drawer.classList.toggle('is-open');
       document.querySelector('.nav-item[data-tab="settings"]').click();
-      showToast('验收预览模式', drawer.classList.contains('is-open') ? '已展开：可一键轮播 16 套特效或预览满月惊喜。' : '已收起预览面板。', { duration: 2600 });
+      showToast('验收预览模式', drawer.classList.contains('is-open') ? '已展开：可一键轮播 16 套特效或预览昨日总结晨报。' : '已收起预览面板。', { duration: 2600 });
     }
   }
 
@@ -1197,36 +1117,6 @@
 
   document.getElementById('previewRecapBtn').addEventListener('click', () => {
     openDailyRecap(true);
-  });
-
-  document.getElementById('previewMilestoneBtn').addEventListener('click', openMilestoneOverlay);
-
-  document.getElementById('previewFill29Btn').addEventListener('click', () => {
-    const now = new Date();
-    for (let i = 1; i <= 29; i++) {
-      const d = new Date(now);
-      d.setDate(now.getDate() - i);
-      const k = toDateKey(d);
-      state.records[k] = {
-        vfx: 1,
-        aeps: i % 7 === 0 ? 1 : 0,
-        posture: 1,
-        clean: i % 3 === 0 ? 1 : 0,
-        fasting: 1,
-        sleep: 1,
-        diet30: 1,
-        offline: 1
-      };
-      if (!state.records[k].aeps) delete state.records[k].aeps;
-      if (!state.records[k].clean) delete state.records[k].clean;
-    }
-    state.milestoneShown = false;
-    delete state.records[todayKey()];
-    saveState();
-    editingOffset = 0;
-    renderAll();
-    document.querySelector('.nav-item[data-tab="today"]').click();
-    showToast('已模拟第 29 天', '现在任意打一次今日的卡，就会立刻触发满 30 天全屏盛典！', { duration: 4000 });
   });
 
   document.getElementById('previewResetBtn').addEventListener('click', () => {
