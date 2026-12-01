@@ -578,6 +578,35 @@ button {
   box-shadow: 0 6px 18px rgba(214, 134, 96, 0.09), inset 0 1.5px 0 rgba(255, 255, 255, 0.94);
 }
 
+/* 超过中午 12 点「早睡不一定早起」自动锁定态 */
+.task-card.is-locked {
+  background: linear-gradient(135deg, rgba(247, 241, 246, 0.86) 0%, rgba(242, 232, 240, 0.72) 100%);
+  border-color: rgba(214, 186, 206, 0.62);
+}
+
+.task-card.is-locked .task-icon {
+  background: linear-gradient(145deg, #f3e8f2, #e9d8e8);
+  color: #9b7496;
+  box-shadow: none;
+}
+
+.task-card.is-locked .task-chip {
+  background: rgba(168, 126, 162, 0.14);
+  color: #82587c;
+}
+
+.task-card.is-locked .check-orb {
+  background: rgba(242, 232, 241, 0.9);
+  border-color: rgba(196, 164, 190, 0.65);
+  color: #8d6488;
+}
+
+.task-hint-pill.is-locked {
+  color: #82587c;
+  background: rgba(255, 255, 255, 0.68);
+  border-color: rgba(196, 164, 190, 0.5);
+}
+
 .task-icon {
   width: 44px;
   height: 44px;

@@ -1,5 +1,5 @@
 // 网络优先：有网时拉取最新页面并更新缓存，离线时自动回退本地缓存
-const CACHE = 'xiaoyue-v5';
+const CACHE = 'xiaoyue-v6';
 const FILES = [
   '/xiaoyue/',
   '/xiaoyue/index.html',

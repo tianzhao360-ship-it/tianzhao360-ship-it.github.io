@@ -13,7 +13,8 @@
     moon: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.2 8.2 0 1 1 9.5 4a6.4 6.4 0 0 0 10.5 10.5z"/></svg>',
     leaf: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 5c-7 0-12 4-13 11 4 2 10 1 13-3 2-2.6 2-5.4 0-8z"/><path d="M5 19c2.5-2.8 5.5-5.3 9-7"/></svg>',
     shield: '<svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.8-3 8.5-7 10-4-1.5-7-5.2-7-10V6l7-3z"/><path d="M9.5 12.2l1.8 1.8 3.6-4"/></svg>',
-    check: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>'
+    check: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>',
+    lock: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
   };
 
   /* =========================================================
@@ -76,6 +77,25 @@
       return h > 0 ? `距 16:00 还有 ${h} 小时 ${m} 分，记得好好吃正餐` : `距 16:00 还有 ${m} 分钟，准备温柔收口啦`;
     }
     return '16:00 轻盈时段已开启，稳住就是胜利';
+  }
+
+  function isAfterNoonSleepLock() {
+    // 超过中午 12:00（12:00 ~ 23:59）禁止打卡「早睡不一定早起」
+    return new Date().getHours() >= 12;
+  }
+
+  function getSleepWindowHintText() {
+    const now = new Date();
+    const h = now.getHours();
+    if (h >= 12) {
+      return '已过中午 12 点，今日早睡打卡已关闭';
+    }
+    const minsLeft = 12 * 60 - (h * 60 + now.getMinutes());
+    const lh = Math.floor(minsLeft / 60);
+    const lm = minsLeft % 60;
+    return lh > 0
+      ? `距中午 12 点截止还剩 ${lh} 小时 ${lm} 分`
+      : `距中午 12 点截止还剩 ${lm} 分钟`;
   }
 
   function getTimeGreeting() {
@@ -462,17 +482,28 @@
     }
   }
 
+  let lastRenderedHour = new Date().getHours();
+
   function checkDayRollover() {
     const nowKey = todayKey();
-    if (nowKey === currentTodayKey) return;
-    currentTodayKey = nowKey;
-    editingOffset = 0;
-    selectedDateKey = nowKey;
-    const d = new Date();
-    viewYear = d.getFullYear();
-    viewMonth = d.getMonth();
-    renderAll();
-    maybeShowDailyRecap();
+    const nowHour = new Date().getHours();
+    if (nowKey !== currentTodayKey) {
+      currentTodayKey = nowKey;
+      lastRenderedHour = nowHour;
+      editingOffset = 0;
+      selectedDateKey = nowKey;
+      const d = new Date();
+      viewYear = d.getFullYear();
+      viewMonth = d.getMonth();
+      renderAll();
+      maybeShowDailyRecap();
+      return;
+    }
+    if (nowHour !== lastRenderedHour) {
+      lastRenderedHour = nowHour;
+      renderHero();
+      renderTasks();
+    }
   }
 
   document.getElementById('recapStartBtn').addEventListener('click', () => {
@@ -519,6 +550,14 @@
       return;
     }
 
+    // 今日超过中午 12:00 后禁止打卡「早睡不一定早起」
+    if (task.id === 'sleep' && editingOffset === 0 && isAfterNoonSleepLock()) {
+      showSleepTease('都过中午 12 点啦，已经不能打卡咯！');
+      showToast('早睡不一定早起 · 中午 12 点已截止', '小悦同志啊，已经超过中午 12 点啦，这项今天已经关闭打卡咯，明天中午 12 点前再来吧（可点旁边「歇歇」记一下哦）。', { warm: true, duration: 4800 });
+      if (state.settings.sound) FX.playChime('rest');
+      return;
+    }
+
     // 若当天之前点了“歇歇”，现在转正完成则自动清除歇息标记
     if (state.rests[dKey] && state.rests[dKey][task.id]) {
       delete state.rests[dKey][task.id];
@@ -556,15 +595,17 @@
     showToast(`${task.title}${weekNote}`, quote, { fxLabel: fxItem.label, duration: 5000 });
 
     if (task.id === 'sleep') {
-      showSleepTease();
+      showSleepTease('你还真好意思呀！');
     }
   }
 
   const sleepTeasePop = document.getElementById('sleepTeasePop');
+  const sleepTeaseText = document.getElementById('sleepTeaseText');
   let sleepTeaseTimer = null;
 
-  function showSleepTease() {
+  function showSleepTease(message) {
     if (!sleepTeasePop) return;
+    if (sleepTeaseText && message) sleepTeaseText.textContent = message;
     sleepTeasePop.classList.remove('is-open');
     void sleepTeasePop.offsetWidth;
     sleepTeasePop.classList.add('is-open');
@@ -821,11 +862,12 @@
     const dayRest = getDayRest(dKey);
     const doneToday = (dayRec[task.id] || 0) > 0;
     const restEntry = dayRest[task.id] || null;
+    const sleepLocked = task.id === 'sleep' && editingOffset === 0 && !doneToday && isAfterNoonSleepLock();
     const weekCount = task.freq === 'weekly' ? getWeekCount(task.id, dObj) : 0;
     const weekMet = task.freq === 'weekly' && weekCount >= task.target;
 
     const card = document.createElement('div');
-    card.className = `task-card${doneToday ? ' is-done' : ''}${!doneToday && restEntry ? ' is-rest' : ''}`;
+    card.className = `task-card${doneToday ? ' is-done' : ''}${!doneToday && restEntry ? ' is-rest' : ''}${sleepLocked && !restEntry ? ' is-locked' : ''}`;
     card.dataset.id = task.id;
     card.setAttribute('role', 'button');
     card.setAttribute('tabindex', '0');
@@ -857,6 +899,12 @@
       extraHtml += `<div class="task-hint-pill">${getFourPmHintText()}</div>`;
     }
 
+    if (task.id === 'sleep' && !doneToday && !restEntry) {
+      if (sleepLocked || editingOffset === 0) {
+        extraHtml += `<div class="task-hint-pill${sleepLocked ? ' is-locked' : ''}">${getSleepWindowHintText()}</div>`;
+      }
+    }
+
     if (task.hasTimer && !doneToday && !restEntry) {
       extraHtml += `<div><button type="button" class="task-tool-btn" data-tool="timer">⏱ 开启 30 分钟呼吸计时</button></div>`;
     }
@@ -870,6 +918,8 @@
       ? editingOffset === -1 ? '昨日已打卡' : '今日已打卡'
       : restEntry
       ? '温柔歇息中'
+      : sleepLocked
+      ? '中午 12 点已截止'
       : task.freq === 'weekly' && weekMet
       ? '本周已完成'
       : task.badgeText;
@@ -888,7 +938,7 @@
       </span>
       <span class="task-actions">
         ${!doneToday ? `<button type="button" class="rest-btn" data-action="rest">${restEntry ? '取消歇' : '歇歇'}</button>` : ''}
-        <span class="check-orb" aria-hidden="true">${ICONS.check}</span>
+        <span class="check-orb" aria-hidden="true">${sleepLocked ? ICONS.lock : ICONS.check}</span>
       </span>
     `;
 
