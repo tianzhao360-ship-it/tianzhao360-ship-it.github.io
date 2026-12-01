@@ -554,6 +554,31 @@
         ? ` · 本周 ${Math.min(getWeekCount(task.id, activeDateObj()), task.target)}/${task.target}`
         : '';
     showToast(`${task.title}${weekNote}`, quote, { fxLabel: fxItem.label, duration: 5000 });
+
+    if (task.id === 'sleep') {
+      showSleepTease();
+    }
+  }
+
+  const sleepTeasePop = document.getElementById('sleepTeasePop');
+  let sleepTeaseTimer = null;
+
+  function showSleepTease() {
+    if (!sleepTeasePop) return;
+    sleepTeasePop.classList.remove('is-open');
+    void sleepTeasePop.offsetWidth;
+    sleepTeasePop.classList.add('is-open');
+    if (sleepTeaseTimer) clearTimeout(sleepTeaseTimer);
+    sleepTeaseTimer = setTimeout(() => {
+      sleepTeasePop.classList.remove('is-open');
+    }, 2600);
+  }
+
+  if (sleepTeasePop) {
+    sleepTeasePop.addEventListener('click', () => {
+      sleepTeasePop.classList.remove('is-open');
+      if (sleepTeaseTimer) clearTimeout(sleepTeaseTimer);
+    });
   }
 
   /* 没做到 / 歇歇 轻选弹窗 */
