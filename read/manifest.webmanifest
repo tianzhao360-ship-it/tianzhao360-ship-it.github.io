@@ -1,0 +1,24 @@
+{
+  "name": "静读",
+  "short_name": "静读",
+  "id": "/read/",
+  "start_url": "/read/",
+  "scope": "/read/",
+  "display": "standalone",
+  "background_color": "#f5efe3",
+  "theme_color": "#f5efe3",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/read/icon-180.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "/read/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
