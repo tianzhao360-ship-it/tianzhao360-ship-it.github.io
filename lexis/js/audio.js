@@ -83,6 +83,21 @@ export class AmericanAudioEngine {
     return this.manifest.has(key) || this.localProxyReady;
   }
 
+  /**
+   * Silently warm up today's bundled Jennifer .m4a audio clips into Service Worker cache
+   * so tapping play feels instantaneous (0ms) even on mobile networks.
+   */
+  preloadWords(words = []) {
+    if (typeof fetch === 'undefined') return;
+    const batch = words.slice(0, 12);
+    for (const w of batch) {
+      const wk = `w-${safeSlug(w.w)}`;
+      if (this.manifest.has(wk)) fetch(`./audio/${encodeURIComponent(wk)}.m4a`).catch(() => {});
+      const sk = `s-${safeSlug(w.w)}`;
+      if (this.manifest.has(sk)) fetch(`./audio/${encodeURIComponent(sk)}.m4a`).catch(() => {});
+    }
+  }
+
   async playWord(wordObj, opts = {}) {
     this.stop();
     const my = this.seq;

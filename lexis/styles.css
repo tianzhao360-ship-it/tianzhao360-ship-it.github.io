@@ -584,6 +584,37 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
   margin-bottom: 16px;
 }
 
+.quiz-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 18px;
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+  margin-bottom: 16px;
+}
+
+.quiz-timer-track {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--glass-subtle);
+  overflow: hidden;
+  margin: 12px 0 6px;
+}
+
+.quiz-timer-fill {
+  height: 100%;
+  background: var(--accent-grad);
+  border-radius: 99px;
+  transition: width 0.1s linear;
+}
+
+.quiz-timer-fill.urgent {
+  background: var(--bad);
+}
+
 /* ---------- Study Stage (Flashcard + Mandatory Spelling) ---------- */
 
 .study-progress-bar {

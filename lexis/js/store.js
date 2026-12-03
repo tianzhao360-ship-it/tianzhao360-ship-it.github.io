@@ -1,7 +1,9 @@
 /**
- * Pure Vocabulary Store for 活词 Lexis v2
- * Tracks daily fixed 30–35 new word goal, FSRS-5 cards, next-day mandatory spelling locks,
- * 56-day heatmap, 7-day forgetting-curve forecast, and full JSON backup/restore.
+ * Pure Vocabulary Store for 活词 Lexis v2.1
+ * - Fixed daily quota: 30–35 new words (default 35)
+ * - Tracks exact today learnedIds for End-of-Day 35-Word Quiz Checkpoint
+ * - Any word missed in study OR missed in Today's Quiz automatically enters
+ *   Wrong Book (inWrongBook=true) + Next-Day Mandatory Spelling Lock (mustSpellAfter)
  */
 
 import {
@@ -9,6 +11,7 @@ import {
   schedule,
   STATE,
   RATING,
+  startOfTomorrow,
   isDueForMandatorySpell,
   isScheduledSpellTomorrow,
   buildDailyPlan
@@ -25,15 +28,16 @@ export function createDefaultState() {
   return {
     version: 2,
     cfg: {
-      theme: 'abyss',      // 'abyss' (极光深海) | 'dusk' (暮霭紫霞) | 'mist' (晨雾琉璃)
-      dailyGoal: 32,       // Fixed 30–35 new words/day
-      retention: 0.90,     // FSRS-5 target retention
-      rate: 1.0,           // 1.0x or 0.8x slow American audio
-      autoPlay: true,      // Auto-play real US voice on each word
-      keySound: true       // Subtle tactile mechanical sound when typing spelling
+      theme: 'abyss',       // 'abyss' | 'dusk' | 'mist'
+      dailyGoal: 35,        // Fixed 30–35 new words/day (default 35)
+      retention: 0.90,
+      rate: 1.0,
+      autoPlay: true,
+      keySound: true,
+      quizTimer: true       // 5-second reflex timer during Daily Quiz
     },
-    cards: {},             // wordId -> FSRS Card
-    daily: {},             // YYYY-MM-DD -> { newDone, reviews, spellPassed, wrongCount }
+    cards: {},
+    daily: {},              // YYYY-MM-DD -> { newDone, reviews, spellPassed, wrongCount, learnedIds, quizDone, quizTotal, quizWrongIds }
     updatedAt: Date.now()
   };
 }
@@ -78,13 +82,44 @@ export class LexisStore {
   ensureToday(ts = Date.now()) {
     const k = todayKey(ts);
     if (!this.state.daily[k]) {
-      this.state.daily[k] = { newDone: 0, reviews: 0, spellPassed: 0, wrongCount: 0 };
+      this.state.daily[k] = {
+        newDone: 0,
+        reviews: 0,
+        spellPassed: 0,
+        wrongCount: 0,
+        learnedIds: [],
+        quizDone: false,
+        quizTotal: 0,
+        quizWrongIds: []
+      };
     }
-    return this.state.daily[k];
+    const log = this.state.daily[k];
+    if (!Array.isArray(log.learnedIds)) log.learnedIds = [];
+    if (!Array.isArray(log.quizWrongIds)) log.quizWrongIds = [];
+    return log;
   }
 
   getTodayLog(ts = Date.now()) {
-    return this.state.daily[todayKey(ts)] || { newDone: 0, reviews: 0, spellPassed: 0, wrongCount: 0 };
+    const log = this.state.daily[todayKey(ts)];
+    return log ? {
+      newDone: log.newDone || 0,
+      reviews: log.reviews || 0,
+      spellPassed: log.spellPassed || 0,
+      wrongCount: log.wrongCount || 0,
+      learnedIds: Array.isArray(log.learnedIds) ? log.learnedIds : [],
+      quizDone: Boolean(log.quizDone),
+      quizTotal: log.quizTotal || 0,
+      quizWrongIds: Array.isArray(log.quizWrongIds) ? log.quizWrongIds : []
+    } : {
+      newDone: 0,
+      reviews: 0,
+      spellPassed: 0,
+      wrongCount: 0,
+      learnedIds: [],
+      quizDone: false,
+      quizTotal: 0,
+      quizWrongIds: []
+    };
   }
 
   recordReview(id, rating, now = Date.now(), opts = {}) {
@@ -94,15 +129,80 @@ export class LexisStore {
       retention: this.state.cfg.retention,
       fromSpellPass: Boolean(opts.fromSpellPass)
     });
+
+    if (rating === RATING.AGAIN) {
+      next.inWrongBook = true;
+      next.wrongTimes = (prev.wrongTimes || 0) + 1;
+    } else if (opts.fromSpellPass) {
+      next.inWrongBook = false;
+    }
     this.state.cards[id] = next;
 
     const log = this.ensureToday(now);
     log.reviews += 1;
     if (wasNew) log.newDone += 1;
+    if (!log.learnedIds.includes(id)) log.learnedIds.push(id);
     if (rating === RATING.AGAIN) log.wrongCount += 1;
     if (opts.fromSpellPass && rating !== RATING.AGAIN) log.spellPassed += 1;
     this.save();
     return next;
+  }
+
+  /**
+   * Record result of Today's End-of-Day Quiz Checkpoint.
+   * Failed word -> IMMEDIATELY added to Wrong Book + locked for mandatory spelling tomorrow!
+   */
+  recordQuizItem(id, passed, now = Date.now()) {
+    const prev = this.getCard(id);
+    const log = this.ensureToday(now);
+
+    if (!passed) {
+      const next = {
+        ...prev,
+        state: prev.state === STATE.NEW ? STATE.LEARNING : STATE.RELEARNING,
+        lapses: (prev.lapses || 0) + 1,
+        wrongTimes: (prev.wrongTimes || 0) + 1,
+        inWrongBook: true,
+        mustSpellAfter: startOfTomorrow(now),
+        due: startOfTomorrow(now),
+        last: now
+      };
+      this.state.cards[id] = next;
+      log.wrongCount += 1;
+      if (!log.quizWrongIds.includes(id)) log.quizWrongIds.push(id);
+      this.save();
+      return next;
+    }
+    return prev;
+  }
+
+  markDailyQuizFinished(totalCount, wrongIds, now = Date.now()) {
+    const log = this.ensureToday(now);
+    log.quizDone = true;
+    log.quizTotal = totalCount;
+    log.quizWrongIds = [...new Set(wrongIds)];
+    this.save();
+  }
+
+  removeFromWrongBook(id) {
+    const c = this.state.cards[id];
+    if (!c) return;
+    c.inWrongBook = false;
+    c.mustSpellAfter = 0;
+    this.save();
+  }
+
+  getWrongBookIds(allWordIds, now = Date.now()) {
+    const items = [];
+    for (const id of allWordIds) {
+      const c = this.state.cards[id];
+      if (!c) continue;
+      if (c.inWrongBook || isDueForMandatorySpell(c, now) || isScheduledSpellTomorrow(c, now)) {
+        items.push({ id, wrongTimes: c.wrongTimes || c.lapses || 1, dueNow: isDueForMandatorySpell(c, now) });
+      }
+    }
+    items.sort((a, b) => (b.dueNow - a.dueNow) || (b.wrongTimes - a.wrongTimes));
+    return items.map(x => x.id);
   }
 
   toggleStar(id) {
@@ -124,23 +224,16 @@ export class LexisStore {
   }
 
   getSummary(allWordIds, now = Date.now()) {
-    let mastered = 0;
-    let learning = 0;
-    let spellDueCount = 0;
-    let spellTomorrowCount = 0;
-    let starredCount = 0;
-
+    let mastered = 0, learning = 0, spellDueCount = 0, spellTomorrowCount = 0, wrongBookCount = 0;
     for (const id of allWordIds) {
       const c = this.state.cards[id];
       if (!c) continue;
-      if (c.starred) starredCount++;
+      if (c.inWrongBook || isDueForMandatorySpell(c, now) || isScheduledSpellTomorrow(c, now)) wrongBookCount++;
       if (isDueForMandatorySpell(c, now)) spellDueCount++;
       else if (isScheduledSpellTomorrow(c, now)) spellTomorrowCount++;
-
       if (c.state === STATE.REVIEW && c.s >= 7) mastered++;
       else if (c.state !== STATE.NEW) learning++;
     }
-
     return {
       total: allWordIds.length,
       mastered,
@@ -148,7 +241,7 @@ export class LexisStore {
       unseen: Math.max(0, allWordIds.length - mastered - learning),
       spellDueCount,
       spellTomorrowCount,
-      starredCount
+      wrongBookCount
     };
   }
 
@@ -170,7 +263,6 @@ export class LexisStore {
     base.setHours(0, 0, 0, 0);
     const t0 = base.getTime();
     const counts = new Array(7).fill(0);
-
     for (const c of Object.values(this.state.cards)) {
       if (c.state === STATE.NEW) continue;
       const targetDue = Math.min(
