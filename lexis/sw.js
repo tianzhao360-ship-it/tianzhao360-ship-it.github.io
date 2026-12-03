@@ -1,4 +1,4 @@
-const CACHE = 'lexis-v2.1.0';
+const CACHE = 'lexis-v2.1.1';
 const SHELL = [
   '/lexis/',
   '/lexis/index.html',

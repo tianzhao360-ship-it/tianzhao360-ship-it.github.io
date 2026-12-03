@@ -167,38 +167,41 @@ export function schedule(card, rating, now = Date.now(), opts = {}) {
     c.spellPassed = (c.spellPassed || 0) + 1;
   }
 
+  const todayMidnight = startOfDay(now);
+  const dueInDays = days => todayMidnight + Math.max(1, days) * DAY_MS;
+
   if (c.state === STATE.NEW) {
     c.d = initDifficulty(rating, w);
     c.s = initStability(rating, w);
     if (rating === RATING.AGAIN) {
       c.state = STATE.LEARNING;
       c.lapses = (c.lapses || 0) + 1;
-      c.due = startOfTomorrow(now);
+      c.due = dueInDays(1);
     } else if (rating === RATING.HARD) {
       c.state = STATE.REVIEW;
-      c.due = now + 1 * DAY_MS;
+      c.due = dueInDays(1);
     } else if (rating === RATING.GOOD) {
       c.state = STATE.REVIEW;
-      c.due = now + nextInterval(c.s, retention, maxInterval) * DAY_MS;
+      c.due = dueInDays(nextInterval(c.s, retention, maxInterval));
     } else {
       c.state = STATE.REVIEW;
-      c.due = now + Math.max(4, nextInterval(c.s, retention, maxInterval)) * DAY_MS;
+      c.due = dueInDays(Math.max(4, nextInterval(c.s, retention, maxInterval)));
     }
   } else if (c.state === STATE.LEARNING || c.state === STATE.RELEARNING) {
     c.d = nextDifficulty(c.d || initDifficulty(RATING.GOOD, w), rating, w);
     c.s = shortTermStability(c.s || initStability(RATING.GOOD, w), rating, w);
     if (rating === RATING.AGAIN) {
       c.lapses = (c.lapses || 0) + 1;
-      c.due = startOfTomorrow(now);
+      c.due = dueInDays(1);
     } else if (rating === RATING.HARD) {
       c.state = STATE.REVIEW;
-      c.due = now + 1 * DAY_MS;
+      c.due = dueInDays(1);
     } else if (rating === RATING.GOOD) {
       c.state = STATE.REVIEW;
-      c.due = now + nextInterval(c.s, retention, maxInterval) * DAY_MS;
+      c.due = dueInDays(nextInterval(c.s, retention, maxInterval));
     } else {
       c.state = STATE.REVIEW;
-      c.due = now + Math.max(3, nextInterval(c.s, retention, maxInterval)) * DAY_MS;
+      c.due = dueInDays(Math.max(3, nextInterval(c.s, retention, maxInterval)));
     }
   } else {
     const r = retrievability(elapsedDays, c.s);
@@ -207,7 +210,7 @@ export function schedule(card, rating, now = Date.now(), opts = {}) {
       c.lapses = (c.lapses || 0) + 1;
       c.s = nextForgetStability(c.d, c.s, r, w);
       c.state = STATE.RELEARNING;
-      c.due = startOfTomorrow(now);
+      c.due = dueInDays(1);
     } else {
       c.s = elapsedDays < 1
         ? shortTermStability(c.s, rating, w)
@@ -216,7 +219,7 @@ export function schedule(card, rating, now = Date.now(), opts = {}) {
       if (rating === RATING.HARD) ivl = Math.max(1, Math.min(ivl, Math.round(elapsedDays * 1.2) || 1));
       if (rating === RATING.EASY) ivl = Math.max(ivl, Math.round(elapsedDays * 1.5) + 1);
       c.state = STATE.REVIEW;
-      c.due = now + ivl * DAY_MS;
+      c.due = dueInDays(ivl);
     }
   }
   return c;
@@ -224,25 +227,27 @@ export function schedule(card, rating, now = Date.now(), opts = {}) {
 
 export function formatInterval(ms) {
   if (ms <= 0) return '现在';
+  const days = Math.round(ms / DAY_MS);
+  if (days >= 1) {
+    if (days < 30) return `${days}天`;
+    const months = (days / 30).toFixed(1).replace(/\.0$/, '');
+    return `${months}个月`;
+  }
   const mins = Math.round(ms / MIN_MS);
   if (mins < 60) return `${Math.max(1, mins)}分钟`;
-  const hours = Math.round(mins / 60);
-  if (hours < 24) return `${hours}小时`;
-  const days = Math.round(ms / DAY_MS);
-  if (days < 30) return `${days}天`;
-  const months = (days / 30).toFixed(1).replace(/\.0$/, '');
-  return `${months}个月`;
+  return `${Math.round(mins / 60)}小时`;
 }
 
 export function previewRatings(card, now = Date.now(), opts = {}) {
   const out = {};
+  const base = startOfDay(now);
   for (const r of [RATING.AGAIN, RATING.HARD, RATING.GOOD, RATING.EASY]) {
     if (r === RATING.AGAIN) {
       out[r] = '明天必拼';
       continue;
     }
     const next = schedule(card, r, now, opts);
-    out[r] = formatInterval(next.due - now);
+    out[r] = formatInterval(next.due - base);
   }
   return out;
 }
