@@ -1,10 +1,11 @@
-/* 静读 · 主应用逻辑 v1.0.0 */
+/* 静读 · 主应用逻辑 v1.1.0 */
 (function () {
   'use strict';
 
-  const APP_VERSION = 'v1.0.0';
-  const CACHE_NAME = 'jingdu-v1';
+  const APP_VERSION = 'v1.1.0';
+  const CACHE_NAME = 'jingdu-v2';
   const STORE_KEY = 'jingdu_state_v1';
+  const TALK_STORE_KEY = 'talk.v1';
   const MX_BOOK_ID = 'maoxuan-7';
 
   const THEMES = [
@@ -15,6 +16,13 @@
   ];
   const TTS_RATES = [0.85, 1.0, 1.15, 1.3, 1.5];
   const TTS_TIMERS = [0, 15, 30, 60];
+  const ALI_ROOTS = ['https://dashscope.aliyuncs.com', 'https://maas.qianwenaiapi.com'];
+  const ALI_VOICES = [
+    { id: 'Kai', short: '凯', label: '凯 · 磁性男声', desc: '沉稳低醇，适合深度阅读' },
+    { id: 'Ethan', short: '晨煦', label: '晨煦 · 温暖男声', desc: '清晰大气，播报感强' },
+    { id: 'Serena', short: '苏瑶', label: '苏瑶 · 温柔女声', desc: '轻柔舒缓，适合睡前听书' },
+    { id: 'Cherry', short: '芊悦', label: '芊悦 · 清亮女声', desc: '亲切自然，咬字明快' }
+  ];
 
   const DEFAULT_STATE = {
     cfg: {
@@ -24,7 +32,11 @@
       lh: 1.88,
       pad: 22,
       mode: 'scroll', // 'scroll' | 'page'
-      ttsRate: 1.0
+      ttsRate: 1.0,
+      ttsVoice: 'Kai',
+      ttsMode: 'auto', // 'auto' (真人优先，断网兜底系统) | 'system'
+      aliKey: '',
+      aliRoot: ''
     },
     lastBookId: MX_BOOK_ID,
     // progress[bookId] = { artId, vol, paraIdx, scrollRatio, pageIdx, updatedAt }
@@ -1305,7 +1317,203 @@
     }
   }
 
-  /* ---------- 离线听书（Web Speech API） ---------- */
+  /* ---------- 真人语音引擎（阿里云 qwen3-tts-flash + 无网系统兜底） ---------- */
+  const ttsAudio = new Audio();
+  ttsAudio.playsInline = true;
+  ttsAudio.preload = 'auto';
+  const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+  const ttsUrlCache = new Map(); // voice|text -> Promise<url>
+  let ttsSeq = 0; // 每次切换/停止递增，作废旧异步回调
+  let ttsEngineActive = 'system'; // 'ali' | 'system'
+
+  function cleanApiKey(v) {
+    const s = String(v || '').replace(/[\s\u200b-\u200d\ufeff"'“”‘’]/g, '');
+    const m = s.match(/sk-[A-Za-z0-9_\-]{8,}/);
+    return m ? m[0] : s;
+  }
+
+  function readTalkSharedAli() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(TALK_STORE_KEY) || 'null');
+      const c = raw && raw.cfg;
+      if (!c) return { key: '', root: '' };
+      const k = cleanApiKey((c.keys && c.keys.qwen) || c.aliKey || '');
+      return { key: k, root: c.aliRoot || '' };
+    } catch (_) {
+      return { key: '', root: '' };
+    }
+  }
+
+  function resolveAliCred() {
+    const own = cleanApiKey(S.cfg.aliKey || '');
+    if (own) return { key: own, root: S.cfg.aliRoot || '', source: 'own' };
+    const shared = readTalkSharedAli();
+    if (shared.key) return { key: shared.key, root: S.cfg.aliRoot || shared.root || '', source: 'talk' };
+    return { key: '', root: '', source: 'none' };
+  }
+
+  function getCurVoiceObj() {
+    return ALI_VOICES.find((v) => v.id === S.cfg.ttsVoice) || ALI_VOICES[0];
+  }
+
+  function unlockAudioForIOS() {
+    try {
+      ttsAudio.muted = true;
+      ttsAudio.src = SILENT_WAV;
+      const p = ttsAudio.play();
+      if (p && p.then) {
+        p.then(() => {
+          ttsAudio.pause();
+          ttsAudio.muted = false;
+        }).catch(() => {
+          ttsAudio.muted = false;
+        });
+      } else {
+        ttsAudio.muted = false;
+      }
+    } catch (_) {
+      ttsAudio.muted = false;
+    }
+  }
+
+  function splitIntoChunks(text, maxLen = 155) {
+    const s = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!s) return [];
+    if (s.length <= maxLen) return [s];
+    const parts = s.split(/(?<=[。！？；!?…])/);
+    const chunks = [];
+    let buf = '';
+    for (const part of parts) {
+      if (!part) continue;
+      if ((buf + part).length <= maxLen) {
+        buf += part;
+      } else {
+        if (buf) chunks.push(buf.trim());
+        if (part.length <= maxLen) {
+          buf = part;
+        } else {
+          // 极长无句号子句再按逗号切分
+          const subs = part.split(/(?<=[，,、])/);
+          let sb = '';
+          for (const sub of subs) {
+            if ((sb + sub).length <= maxLen) sb += sub;
+            else {
+              if (sb) chunks.push(sb.trim());
+              if (sub.length <= maxLen) sb = sub;
+              else {
+                for (let k = 0; k < sub.length; k += maxLen) {
+                  chunks.push(sub.slice(k, k + maxLen).trim());
+                }
+                sb = '';
+              }
+            }
+          }
+          buf = sb;
+        }
+      }
+    }
+    if (buf.trim()) chunks.push(buf.trim());
+    return chunks.filter(Boolean);
+  }
+
+  async function requestAliTtsUrl(text, voiceId) {
+    const cred = resolveAliCred();
+    if (!cred.key) throw new Error('NO_KEY');
+
+    const roots = cred.root
+      ? [cred.root, ...ALI_ROOTS.filter((x) => x !== cred.root)]
+      : ALI_ROOTS;
+
+    let lastErr = null;
+    for (const root of roots) {
+      try {
+        const resp = await fetch(`${root}/api/v1/services/aigc/multimodal-generation/generation`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: 'Bearer ' + cred.key
+          },
+          body: JSON.stringify({
+            model: 'qwen3-tts-flash',
+            input: { text, voice: voiceId, language_type: 'Chinese' }
+          })
+        });
+        if (resp.status === 401 || resp.status === 403) {
+          lastErr = new Error('密钥无效或未开通语音权限');
+          continue;
+        }
+        if (!resp.ok) {
+          let msg = `语音服务返回 ${resp.status}`;
+          try {
+            const ej = await resp.json();
+            if (ej.message) msg = ej.message;
+          } catch (_) {}
+          throw new Error(msg);
+        }
+        const j = await resp.json();
+        const url = j?.output?.audio?.url;
+        if (!url) throw new Error(j?.message || '未返回音频地址');
+        if (S.cfg.aliRoot !== root) {
+          S.cfg.aliRoot = root;
+          saveState();
+        }
+        return url.replace(/^http:\/\//, 'https://');
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error('真人语音连接失败');
+  }
+
+  function getCachedAliUrl(text, voiceId) {
+    const ck = `${voiceId}|${text}`;
+    if (ttsUrlCache.has(ck)) return ttsUrlCache.get(ck);
+    const p = requestAliTtsUrl(text, voiceId);
+    ttsUrlCache.set(ck, p);
+    if (ttsUrlCache.size > 100) {
+      ttsUrlCache.delete(ttsUrlCache.keys().next().value);
+    }
+    p.catch(() => ttsUrlCache.delete(ck));
+    return p;
+  }
+
+  function playAudioUrl(url, seq) {
+    return new Promise((resolve, reject) => {
+      if (seq !== ttsSeq) return resolve('CANCELLED');
+      const clean = () => {
+        ttsAudio.onended = null;
+        ttsAudio.onerror = null;
+      };
+      ttsAudio.onended = () => { clean(); resolve('ENDED'); };
+      ttsAudio.onerror = () => { clean(); reject(new Error('音频播放失败')); };
+      ttsAudio.src = url;
+      ttsAudio.playbackRate = S.cfg.ttsRate || 1.0;
+      const p = ttsAudio.play();
+      if (p && p.catch) {
+        p.catch((e) => { clean(); reject(e); });
+      }
+    });
+  }
+
+  function updateMediaSession() {
+    if (!('mediaSession' in navigator) || !R.article) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: R.article.title,
+        artist: `${R.bookTitle} · ${getCurVoiceObj().short}`,
+        album: '静读'
+      });
+      navigator.mediaSession.setActionHandler('play', () => toggleTtsPause(false));
+      navigator.mediaSession.setActionHandler('pause', () => toggleTtsPause(true));
+      navigator.mediaSession.setActionHandler('previoustrack', () => {
+        if (R.ttsActive) speakParaAt(Math.max(0, R.ttsParaIdx - 1));
+      });
+      navigator.mediaSession.setActionHandler('nexttrack', () => {
+        if (R.ttsActive) speakParaAt(R.ttsParaIdx + 1);
+      });
+    } catch (_) {}
+  }
+
   function pickZhVoice() {
     const voices = window.speechSynthesis?.getVoices?.() || [];
     return (
@@ -1320,39 +1528,90 @@
     $$('.is-speaking', $('#readerCanvas')).forEach((el) => el.classList.remove('is-speaking'));
   }
 
-  function speakParaAt(pIdx) {
+  function nextNonEmptyParaText(startIdx) {
+    if (!R.article) return '';
+    for (let i = startIdx; i < R.article.paras.length; i++) {
+      const raw = R.article.paras[i];
+      const t = stripNoteTokens(typeof raw === 'object' ? raw.c : raw).trim();
+      if (t) return t;
+    }
+    return '';
+  }
+
+  async function speakParaAt(pIdx) {
     if (!R.ttsActive || !R.article) return;
+    const seq = ++ttsSeq;
+    try { ttsAudio.pause(); } catch (_) {}
+    if ('speechSynthesis' in window) {
+      try { window.speechSynthesis.cancel(); } catch (_) {}
+    }
+
     while (pIdx < R.article.paras.length) {
       const raw = R.article.paras[pIdx];
       const txt = stripNoteTokens(typeof raw === 'object' ? raw.c : raw).trim();
       if (txt) {
         R.ttsParaIdx = pIdx;
+        R.ttsPaused = false;
         clearSpeakingHighlight();
         const el = $(`[data-pidx="${pIdx}"]`, $('#readerCanvas'));
         if (el) {
           el.classList.add('is-speaking');
           scrollToPara(pIdx, false);
         }
-        $('#ttsStatusText').textContent = `朗读中 · 第 ${pIdx + 1}/${R.article.paras.length} 段`;
         $('#ttsPlayBtn').textContent = '暂停';
 
-        window.speechSynthesis.cancel();
-        const u = new SpeechSynthesisUtterance(txt);
-        u.lang = 'zh-CN';
-        u.rate = S.cfg.ttsRate || 1.0;
-        const v = pickZhVoice();
-        if (v) u.voice = v;
-        u.onend = () => {
-          if (R.ttsActive && !R.ttsPaused) {
+        const cred = resolveAliCred();
+        const useAli = S.cfg.ttsMode !== 'system' && !!cred.key && navigator.onLine !== false;
+        ttsEngineActive = useAli ? 'ali' : 'system';
+        $('#ttsCfgShortcut').hidden = useAli;
+        const vObj = getCurVoiceObj();
+        $('#ttsVoiceBtn').textContent = useAli ? vObj.short : '系统';
+
+        if (useAli) {
+          const chunks = splitIntoChunks(txt, 155);
+          updateMediaSession();
+          for (let ci = 0; ci < chunks.length; ci++) {
+            if (seq !== ttsSeq || !R.ttsActive) return;
+            $('#ttsStatusText').textContent = `真人朗读 · ${vObj.short} · 第 ${pIdx + 1}/${R.article.paras.length} 段`;
+            // 后台提前预取下一句或下一段首句
+            if (ci + 1 < chunks.length) {
+              getCachedAliUrl(chunks[ci + 1], vObj.id).catch(() => {});
+            } else {
+              const nextTxt = nextNonEmptyParaText(pIdx + 1);
+              if (nextTxt) {
+                const nextFirst = splitIntoChunks(nextTxt, 155)[0];
+                if (nextFirst) getCachedAliUrl(nextFirst, vObj.id).catch(() => {});
+              }
+            }
+            try {
+              const url = await getCachedAliUrl(chunks[ci], vObj.id);
+              if (seq !== ttsSeq || !R.ttsActive) return;
+              const res = await playAudioUrl(url, seq);
+              if (res === 'CANCELLED' || seq !== ttsSeq || !R.ttsActive) return;
+            } catch (err) {
+              if (seq !== ttsSeq || !R.ttsActive) return;
+              toast(`真人语音暂不可用（${err.message || '网络异常'}），已切换系统朗读`, 3200);
+              ttsEngineActive = 'system';
+              $('#ttsCfgShortcut').hidden = false;
+              $('#ttsVoiceBtn').textContent = '系统';
+              speakSystemText(chunks.slice(ci).join(''), pIdx, seq);
+              return;
+            }
+          }
+          if (seq === ttsSeq && R.ttsActive && !R.ttsPaused) {
             speakParaAt(pIdx + 1);
           }
-        };
-        u.onerror = () => {};
-        window.speechSynthesis.speak(u);
+          return;
+        }
+
+        // 无网或未配置密钥：兜底系统语音
+        $('#ttsStatusText').textContent = `系统朗读 · 第 ${pIdx + 1}/${R.article.paras.length} 段`;
+        speakSystemText(txt, pIdx, seq);
         return;
       }
       pIdx++;
     }
+
     // 本篇读完自动连播下一篇
     markCurrentRead();
     if (R.curIdx < R.flatList.length - 1) {
@@ -1364,21 +1623,66 @@
     }
   }
 
-  function startTts(fromParaIdx = null) {
+  function speakSystemText(txt, pIdx, seq) {
     if (!('speechSynthesis' in window)) {
-      toast('当前浏览器不支持系统语音朗读');
+      toast('当前浏览器不支持系统朗读，请配置阿里云密钥开启真人朗读');
+      stopTts();
       return;
     }
+    window.speechSynthesis.cancel();
+    const tStart = Date.now();
+    const u = new SpeechSynthesisUtterance(txt);
+    u.lang = 'zh-CN';
+    u.rate = S.cfg.ttsRate || 1.0;
+    const v = pickZhVoice();
+    if (v) u.voice = v;
+    u.onend = () => {
+      if (seq !== ttsSeq || !R.ttsActive || R.ttsPaused) return;
+      // 防止无语音引擎环境瞬间触发 onend 导致连续跳段
+      if (txt.length > 6 && Date.now() - tStart < 120) {
+        toast('当前系统语音未就绪，请点“换真人声”启用真人朗读', 3200);
+        R.ttsPaused = true;
+        $('#ttsPlayBtn').textContent = '继续';
+        return;
+      }
+      speakParaAt(pIdx + 1);
+    };
+    u.onerror = () => {};
+    window.speechSynthesis.speak(u);
+  }
+
+  function toggleTtsPause(forcePause = null) {
+    if (!R.ttsActive) return;
+    const shouldPause = forcePause !== null ? forcePause : !R.ttsPaused;
+    if (shouldPause) {
+      R.ttsPaused = true;
+      if (ttsEngineActive === 'ali') ttsAudio.pause();
+      else if ('speechSynthesis' in window) window.speechSynthesis.pause();
+      $('#ttsPlayBtn').textContent = '继续';
+    } else {
+      R.ttsPaused = false;
+      if (ttsEngineActive === 'ali') ttsAudio.play().catch(() => {});
+      else if ('speechSynthesis' in window) window.speechSynthesis.resume();
+      $('#ttsPlayBtn').textContent = '暂停';
+    }
+  }
+
+  function startTts(fromParaIdx = null) {
     if (!R.article) return;
+    unlockAudioForIOS();
     R.ttsActive = true;
     R.ttsPaused = false;
     $('#ttsBar').hidden = false;
     $('#ttsRateBtn').textContent = (S.cfg.ttsRate || 1.0) + 'x';
     $('#rTtsBtn').classList.add('is-active');
 
+    const cred = resolveAliCred();
+    if (!cred.key && S.cfg.ttsMode !== 'system') {
+      toast('未检测到阿里云密钥，先用系统语音；点“换真人声”可切换自然人声', 3500);
+    }
+
     let startIdx = fromParaIdx;
     if (startIdx == null) {
-      // 自动找到当前视口可见的第一段
       const bodyTop = $('#readerBody').getBoundingClientRect().top;
       const visible = $$('[data-pidx]', $('#readerCanvas')).find((el) => el.getBoundingClientRect().bottom > bodyTop + 20);
       startIdx = visible ? Number(visible.dataset.pidx) : 0;
@@ -1387,8 +1691,14 @@
   }
 
   function stopTts() {
+    ttsSeq++;
     R.ttsActive = false;
     R.ttsPaused = false;
+    try {
+      ttsAudio.pause();
+      ttsAudio.onended = null;
+      ttsAudio.onerror = null;
+    } catch (_) {}
     if ('speechSynthesis' in window) {
       try { window.speechSynthesis.cancel(); } catch (_) {}
     }
@@ -1400,6 +1710,136 @@
     $('#ttsBar').hidden = true;
     $('#rTtsBtn')?.classList.remove('is-active');
     clearSpeakingHighlight();
+  }
+
+  function openVoiceConfigSheet() {
+    const cred = resolveAliCred();
+    const ownKey = cleanApiKey(S.cfg.aliKey || '');
+    const hint = cred.source === 'talk'
+      ? `已自动检测到你在「口语陪练」中填写的阿里云密钥（${cred.key.slice(0, 6)}…），可直接试听真人声，无需重复粘贴。`
+      : cred.source === 'own'
+        ? `当前已保存专属密钥（${ownKey.slice(0, 6)}…，仅存于本机）。`
+        : '粘贴你的阿里云百炼 / 千问 API Key（以 sk- 开头），仅保存在本机浏览器，绝不上传。';
+
+    openSheet(`
+      <div class="sheet-head">
+        <h3>真人语音设置</h3>
+        <button type="button" class="link-btn" id="vcClose">关闭</button>
+      </div>
+      <p class="panel-desc">${esc(hint)}</p>
+      <input type="password" id="vcKeyInput" class="key-input" placeholder="粘贴阿里云 API Key（sk-...）" value="${esc(ownKey)}">
+      <div class="typo-row" style="padding-top:4px">
+        <span class="typo-label">模式</span>
+        <div class="typo-ctrl">
+          <button type="button" class="step-pill ${S.cfg.ttsMode !== 'system' ? 'is-on' : ''}" data-tts-mode="auto">真人优先</button>
+          <button type="button" class="step-pill ${S.cfg.ttsMode === 'system' ? 'is-on' : ''}" data-tts-mode="system">仅系统离线</button>
+        </div>
+      </div>
+      <div style="margin:12px 0">
+        <div class="typo-label" style="margin-bottom:8px">选择真人音色</div>
+        <div class="voice-grid" id="vcVoiceGrid">
+          ${ALI_VOICES.map((v) => `
+            <button type="button" class="voice-card ${S.cfg.ttsVoice === v.id ? 'is-on' : ''}" data-pick-voice="${v.id}">
+              <b>${esc(v.label)}</b>
+              <small>${esc(v.desc)}</small>
+            </button>
+          `).join('')}
+        </div>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn-soft grow" id="vcTestBtn">保存并试听</button>
+        <button type="button" class="btn-primary grow" id="vcSaveBtn">保存设置</button>
+      </div>
+    `);
+
+    const panel = $('#sheetPanel');
+    $('#vcClose', panel).addEventListener('click', closeSheet);
+
+    $$('[data-tts-mode]', panel).forEach((b) => b.addEventListener('click', () => {
+      S.cfg.ttsMode = b.dataset.ttsMode;
+      saveState();
+      openVoiceConfigSheet();
+    }));
+
+    $$('[data-pick-voice]', panel).forEach((b) => b.addEventListener('click', () => {
+      S.cfg.ttsVoice = b.dataset.pickVoice;
+      saveState();
+      $$('[data-pick-voice]', panel).forEach((x) => x.classList.toggle('is-on', x.dataset.pickVoice === S.cfg.ttsVoice));
+      renderVoicePanel();
+    }));
+
+    const saveInputKey = () => {
+      const cleaned = cleanApiKey($('#vcKeyInput', panel).value);
+      S.cfg.aliKey = cleaned;
+      if (cleaned) S.cfg.aliRoot = ''; // 换新密钥时重新自动探测接口域名
+      saveState();
+      renderVoicePanel();
+    };
+
+    $('#vcSaveBtn', panel).addEventListener('click', () => {
+      saveInputKey();
+      closeSheet();
+      toast('真人语音设置已保存');
+      if (R.ttsActive) speakParaAt(R.ttsParaIdx);
+    });
+
+    $('#vcTestBtn', panel).addEventListener('click', async () => {
+      saveInputKey();
+      await runVoiceSampleTest();
+    });
+  }
+
+  async function runVoiceSampleTest() {
+    const cred = resolveAliCred();
+    if (!cred.key) {
+      toast('请先粘贴阿里云百炼 API Key');
+      openVoiceConfigSheet();
+      return;
+    }
+    unlockAudioForIOS();
+    const vObj = getCurVoiceObj();
+    toast(`正在合成「${vObj.short}」真人试听…`, 3000);
+    try {
+      const seq = ++ttsSeq;
+      const url = await getCachedAliUrl('谁是我们的敌人？谁是我们的朋友？这个问题是革命的首要问题。', vObj.id);
+      await playAudioUrl(url, seq);
+      renderVoicePanel();
+    } catch (err) {
+      toast('试听失败：' + (err.message || '请检查密钥或网络'), 3500);
+    }
+  }
+
+  function renderVoicePanel() {
+    const statusEl = $('#voiceStatusLabel');
+    const grid = $('#meVoiceGrid');
+    if (!statusEl || !grid) return;
+
+    const cred = resolveAliCred();
+    if (S.cfg.ttsMode === 'system') {
+      statusEl.textContent = '仅系统离线语音';
+    } else if (cred.source === 'own') {
+      statusEl.textContent = '已就绪 · 专属密钥';
+    } else if (cred.source === 'talk') {
+      statusEl.textContent = '已就绪 · 复用口语陪练';
+    } else {
+      statusEl.textContent = '未配密钥（系统语音）';
+    }
+
+    grid.innerHTML = ALI_VOICES.map((v) => `
+      <button type="button" class="voice-card ${S.cfg.ttsVoice === v.id ? 'is-on' : ''}" data-me-voice="${v.id}">
+        <b>${esc(v.label)}</b>
+        <small>${esc(v.desc)}</small>
+      </button>
+    `).join('');
+
+    $$('[data-me-voice]', grid).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        S.cfg.ttsVoice = btn.dataset.meVoice;
+        saveState();
+        renderVoicePanel();
+        toast(`已切换人声：${getCurVoiceObj().label}`);
+      });
+    });
   }
 
   function cycleTtsTimer() {
@@ -1577,6 +2017,7 @@
     }
     $('#readCalendar').innerHTML = cells.join('');
 
+    renderVoicePanel();
     checkOfflineCacheStatus();
   }
 
@@ -1628,11 +2069,14 @@
 
   /* ---------- 备份导出与导入 ---------- */
   function exportBackup() {
+    // 导出备份时自动剥离 API Key，避免分享备份文件时意外泄露密钥
+    const safeState = JSON.parse(JSON.stringify(S));
+    if (safeState.cfg) safeState.cfg.aliKey = '';
     const payload = {
       app: 'jingdu',
       version: APP_VERSION,
       exportedAt: new Date().toISOString(),
-      state: S
+      state: safeState
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -1705,6 +2149,8 @@
     $('#noteSearchInput').addEventListener('input', renderNotesTab);
 
     // 我的页操作
+    $('#openVoiceCfgBtn').addEventListener('click', openVoiceConfigSheet);
+    $('#testVoiceBtn').addEventListener('click', runVoiceSampleTest);
     $('#cacheAllBtn').addEventListener('click', cacheAllVolumes);
     $('#exportDataBtn').addEventListener('click', exportBackup);
     $('#importDataBtn').addEventListener('click', () => $('#importDataFile').click());
@@ -1870,30 +2316,38 @@
     });
 
     // 听书控制条事件
-    $('#ttsPlayBtn').addEventListener('click', () => {
-      if (!R.ttsActive) return;
-      if (R.ttsPaused) {
-        R.ttsPaused = false;
-        window.speechSynthesis.resume();
-        $('#ttsPlayBtn').textContent = '暂停';
-      } else {
-        R.ttsPaused = true;
-        window.speechSynthesis.pause();
-        $('#ttsPlayBtn').textContent = '继续';
-      }
-    });
+    $('#ttsPlayBtn').addEventListener('click', () => toggleTtsPause());
     $('#ttsPrevBtn').addEventListener('click', () => {
       if (R.ttsActive) speakParaAt(Math.max(0, R.ttsParaIdx - 1));
     });
     $('#ttsNextBtn').addEventListener('click', () => {
       if (R.ttsActive) speakParaAt(R.ttsParaIdx + 1);
     });
+    $('#ttsVoiceBtn').addEventListener('click', () => {
+      const cred = resolveAliCred();
+      if (!cred.key || S.cfg.ttsMode === 'system') {
+        openVoiceConfigSheet();
+        return;
+      }
+      const idx = ALI_VOICES.findIndex((v) => v.id === S.cfg.ttsVoice);
+      const next = ALI_VOICES[(idx + 1) % ALI_VOICES.length];
+      S.cfg.ttsVoice = next.id;
+      saveState();
+      $('#ttsVoiceBtn').textContent = next.short;
+      toast(`已换人声：${next.label}`);
+      if (R.ttsActive && !R.ttsPaused) speakParaAt(R.ttsParaIdx);
+    });
+    $('#ttsCfgShortcut').addEventListener('click', openVoiceConfigSheet);
     $('#ttsRateBtn').addEventListener('click', () => {
       const idx = TTS_RATES.indexOf(S.cfg.ttsRate);
       S.cfg.ttsRate = TTS_RATES[(idx + 1) % TTS_RATES.length];
       saveState();
       $('#ttsRateBtn').textContent = S.cfg.ttsRate + 'x';
-      if (R.ttsActive && !R.ttsPaused) speakParaAt(R.ttsParaIdx);
+      if (ttsEngineActive === 'ali') {
+        ttsAudio.playbackRate = S.cfg.ttsRate;
+      } else if (R.ttsActive && !R.ttsPaused) {
+        speakParaAt(R.ttsParaIdx);
+      }
     });
     $('#ttsTimerBtn').addEventListener('click', cycleTtsTimer);
     $('#ttsCloseBtn').addEventListener('click', stopTts);

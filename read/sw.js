@@ -1,11 +1,11 @@
 // 静读 · Service Worker（网络优先，离线回退本地缓存；支持全本分卷离线保存）
-const CACHE = 'jingdu-v1';
+const CACHE = 'jingdu-v2';
 const CORE_FILES = [
   '/read/',
   '/read/index.html',
-  '/read/styles.css?v=1.0.0',
-  '/read/db.js?v=1.0.0',
-  '/read/app.js?v=1.0.0',
+  '/read/styles.css?v=1.1.0',
+  '/read/db.js?v=1.1.0',
+  '/read/app.js?v=1.1.0',
   '/read/manifest.webmanifest',
   '/read/icon-180.png',
   '/read/icon-512.png',

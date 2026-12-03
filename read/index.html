@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/read/icon-180.png">
   <link rel="icon" type="image/png" href="/read/icon-180.png">
   <title>静读</title>
-  <link rel="stylesheet" href="/read/styles.css?v=1.0.0">
+  <link rel="stylesheet" href="/read/styles.css?v=1.1.0">
 </head>
 <body>
   <!-- 主外壳（书架 / 摘录 / 我的） -->
@@ -101,6 +101,19 @@
         </div>
         <div class="cal-weekdays"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
         <div id="readCalendar" class="cal-grid"></div>
+      </div>
+
+      <div class="panel-card">
+        <div class="panel-row-head">
+          <h3>真人语音朗读</h3>
+          <span class="muted" id="voiceStatusLabel">检测中…</span>
+        </div>
+        <p class="panel-desc">接入阿里云百炼 <code>qwen3-tts-flash</code> 真人级中文朗读（自动复用同域名「口语陪练」已填密钥，也可单独粘贴，仅存于本机浏览器）。</p>
+        <div class="voice-grid" id="meVoiceGrid"></div>
+        <div class="btn-row" style="margin-top:10px">
+          <button type="button" class="btn-soft grow" id="openVoiceCfgBtn">配置密钥</button>
+          <button type="button" class="btn-primary grow" id="testVoiceBtn">试听人声</button>
+        </div>
       </div>
 
       <div class="panel-card">
@@ -220,16 +233,20 @@
       </div>
     </footer>
 
-    <!-- 离线听书悬浮控制条 -->
+    <!-- 听书悬浮控制条 -->
     <div id="ttsBar" class="tts-bar" hidden>
       <div class="tts-info">
         <b id="ttsStatusText">正在朗读</b>
-        <span id="ttsTimerBadge" class="tts-timer"></span>
+        <div class="tts-meta-right">
+          <button type="button" class="tts-link" id="ttsCfgShortcut" hidden>换真人声</button>
+          <span id="ttsTimerBadge" class="tts-timer"></span>
+        </div>
       </div>
       <div class="tts-controls">
         <button type="button" class="tts-btn" id="ttsPrevBtn" aria-label="上一段">‹</button>
         <button type="button" class="tts-btn primary" id="ttsPlayBtn" aria-label="播放或暂停">暂停</button>
         <button type="button" class="tts-btn" id="ttsNextBtn" aria-label="下一段">›</button>
+        <button type="button" class="tts-chip" id="ttsVoiceBtn">凯</button>
         <button type="button" class="tts-chip" id="ttsRateBtn">1.0x</button>
         <button type="button" class="tts-chip" id="ttsTimerBtn">定时</button>
         <button type="button" class="tts-btn close" id="ttsCloseBtn" aria-label="关闭听书">✕</button>
@@ -266,7 +283,7 @@
   <!-- 轻提示 Toast -->
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
-  <script src="/read/db.js?v=1.0.0"></script>
-  <script src="/read/app.js?v=1.0.0"></script>
+  <script src="/read/db.js?v=1.1.0"></script>
+  <script src="/read/app.js?v=1.1.0"></script>
 </body>
 </html>
