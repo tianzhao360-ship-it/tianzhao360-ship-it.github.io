@@ -1,8 +1,16 @@
 /**
- * FSRS-5 (Free Spaced Repetition Scheduler v5) Implementation
- * Reference: open-spaced-repetition/fsrs4anki (19-parameter FSRS-5 model)
- * States: 0 = New, 1 = Learning, 2 = Review, 3 = Relearning
- * Ratings: 1 = Again, 2 = Hard, 3 = Good, 4 = Easy
+ * FSRS-5 Forgetting Curve + Next-Day Mandatory Spelling Lock Engine
+ *
+ * Pure vocabulary mastery rules tailored for YG:
+ *  1. Fixed daily new word goal: 30–35 words/day (default 32).
+ *  2. Authentic FSRS-5 forgetting curve (19-parameter open-source model).
+ *  3. Hard rule for wrong words:
+ *     - Any word rated AGAIN (1) or failed in quiz/spelling gets:
+ *         mustSpellAfter = startOfTomorrow(now)
+ *     - On the next day (or later), that word is AUTOMATICALLY placed at the
+ *       front of the session in MANDATORY SPELLING MODE (hear real US human audio +
+ *       see Chinese meaning -> must spell letter-by-letter accurately to unlock!).
+ *     - Failing the spelling test keeps mustSpellAfter locked for tomorrow again.
  */
 
 export const STATE = Object.freeze({
@@ -13,13 +21,12 @@ export const STATE = Object.freeze({
 });
 
 export const RATING = Object.freeze({
-  AGAIN: 1,
-  HARD: 2,
-  GOOD: 3,
-  EASY: 4
+  AGAIN: 1,  // 不认识 / 拼错 -> 当轮回炉 + 明天强制拼写
+  HARD: 2,   // 有点模糊
+  GOOD: 3,   // 记住了
+  EASY: 4    // 太简单
 });
 
-// Official FSRS-5 default 19 weights
 export const DEFAULT_W = Object.freeze([
   0.40255, 1.18385, 3.173, 15.69105,
   7.1949, 0.5345, 1.4604, 0.0046,
@@ -30,12 +37,23 @@ export const DEFAULT_W = Object.freeze([
 ]);
 
 const DECAY = -0.5;
-const FACTOR = 19 / 81; // ensures R(S, S) = 0.9
+const FACTOR = 19 / 81;
 const DAY_MS = 86400000;
 const MIN_MS = 60000;
 
-function clamp(v, min, max) {
-  return Math.max(min, Math.min(max, v));
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+export function startOfDay(ts = Date.now()) {
+  const d = new Date(ts);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+export function startOfTomorrow(ts = Date.now()) {
+  const d = new Date(ts);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() + 1);
+  return d.getTime();
 }
 
 export function createCard(id) {
@@ -43,15 +61,16 @@ export function createCard(id) {
     id,
     state: STATE.NEW,
     due: 0,
-    s: 0,          // Stability (days)
-    d: 0,          // Difficulty (1..10)
-    reps: 0,       // Total reviews
-    lapses: 0,     // Forgot count
-    last: 0,       // Last review timestamp (ms)
-    modeIdx: 0,    // Rotates 4 anti-cue modes: 0=context, 1=listen, 2=collocation, 3=spell
-    spoken: 0,     // Successful shadowing / speaking count
-    output: 0,     // Active sentence output count
-    known: false   // Marked known via placement test or quick-pass
+    s: 0,
+    d: 0,
+    reps: 0,
+    lapses: 0,
+    last: 0,
+    // Timestamp (local midnight of next day) when this wrong word MUST appear for spelling
+    mustSpellAfter: 0,
+    wrongToday: false,
+    spellPassed: 0,
+    starred: false
   };
 }
 
@@ -62,7 +81,7 @@ export function retrievability(elapsedDays, stability) {
 }
 
 export function nextInterval(stability, desiredRetention = 0.9, maxInterval = 365) {
-  const r = clamp(desiredRetention, 0.75, 0.97);
+  const r = clamp(desiredRetention, 0.78, 0.96);
   const raw = (stability / FACTOR) * (Math.pow(r, 1 / DECAY) - 1);
   return clamp(Math.round(raw), 1, maxInterval);
 }
@@ -79,7 +98,6 @@ function nextDifficulty(d, rating, w = DEFAULT_W) {
   const d0Easy = initDifficulty(RATING.EASY, w);
   const delta = -w[6] * (rating - 3);
   const nextD = d + delta * ((10 - d) / 9);
-  // Mean reversion toward D0(4)
   return clamp(w[7] * d0Easy + (1 - w[7]) * nextD, 1, 10);
 }
 
@@ -110,8 +128,23 @@ function nextForgetStability(d, s, r, w = DEFAULT_W) {
 }
 
 /**
- * Schedule next state of a card for a given rating.
- * Returns a new card object (pure function, no mutation).
+ * Is this card currently locked for mandatory spelling today?
+ * True whenever mustSpellAfter > 0 and now >= mustSpellAfter.
+ */
+export function isDueForMandatorySpell(card, now = Date.now()) {
+  return Boolean(card && card.mustSpellAfter > 0 && now >= card.mustSpellAfter);
+}
+
+/**
+ * Is this card scheduled to appear tomorrow for mandatory spelling?
+ */
+export function isScheduledSpellTomorrow(card, now = Date.now()) {
+  return Boolean(card && card.mustSpellAfter > now);
+}
+
+/**
+ * Schedule next FSRS-5 state + enforce Next-Day Mandatory Spelling rule.
+ * opts.fromSpellPass: true when the user just passed the mandatory spelling test!
  */
 export function schedule(card, rating, now = Date.now(), opts = {}) {
   const retention = opts.retention ?? 0.9;
@@ -123,54 +156,58 @@ export function schedule(card, rating, now = Date.now(), opts = {}) {
   c.reps = (c.reps || 0) + 1;
   c.last = now;
 
+  if (rating === RATING.AGAIN) {
+    // Hard rule: mark for mandatory spelling starting tomorrow 00:00
+    c.mustSpellAfter = startOfTomorrow(now);
+    c.wrongToday = true;
+  } else if (opts.fromSpellPass) {
+    // Successfully spelled yesterday's wrong word -> unlock!
+    c.mustSpellAfter = 0;
+    c.wrongToday = false;
+    c.spellPassed = (c.spellPassed || 0) + 1;
+  }
+
   if (c.state === STATE.NEW) {
     c.d = initDifficulty(rating, w);
     c.s = initStability(rating, w);
-
     if (rating === RATING.AGAIN) {
       c.state = STATE.LEARNING;
       c.lapses = (c.lapses || 0) + 1;
-      c.due = now + 5 * MIN_MS;
+      c.due = startOfTomorrow(now);
     } else if (rating === RATING.HARD) {
-      c.state = STATE.LEARNING;
-      c.due = now + 15 * MIN_MS;
+      c.state = STATE.REVIEW;
+      c.due = now + 1 * DAY_MS;
     } else if (rating === RATING.GOOD) {
       c.state = STATE.REVIEW;
-      const ivl = nextInterval(c.s, retention, maxInterval);
-      c.due = now + ivl * DAY_MS;
+      c.due = now + nextInterval(c.s, retention, maxInterval) * DAY_MS;
     } else {
-      // Easy
       c.state = STATE.REVIEW;
-      const ivl = Math.max(4, nextInterval(c.s, retention, maxInterval));
-      c.due = now + ivl * DAY_MS;
+      c.due = now + Math.max(4, nextInterval(c.s, retention, maxInterval)) * DAY_MS;
     }
   } else if (c.state === STATE.LEARNING || c.state === STATE.RELEARNING) {
     c.d = nextDifficulty(c.d || initDifficulty(RATING.GOOD, w), rating, w);
     c.s = shortTermStability(c.s || initStability(RATING.GOOD, w), rating, w);
-
     if (rating === RATING.AGAIN) {
-      c.due = now + 5 * MIN_MS;
+      c.lapses = (c.lapses || 0) + 1;
+      c.due = startOfTomorrow(now);
     } else if (rating === RATING.HARD) {
-      c.due = now + 20 * MIN_MS;
+      c.state = STATE.REVIEW;
+      c.due = now + 1 * DAY_MS;
     } else if (rating === RATING.GOOD) {
       c.state = STATE.REVIEW;
-      const ivl = nextInterval(c.s, retention, maxInterval);
-      c.due = now + ivl * DAY_MS;
+      c.due = now + nextInterval(c.s, retention, maxInterval) * DAY_MS;
     } else {
       c.state = STATE.REVIEW;
-      const ivl = Math.max(3, nextInterval(c.s, retention, maxInterval));
-      c.due = now + ivl * DAY_MS;
+      c.due = now + Math.max(3, nextInterval(c.s, retention, maxInterval)) * DAY_MS;
     }
   } else {
-    // STATE.REVIEW
     const r = retrievability(elapsedDays, c.s);
     c.d = nextDifficulty(c.d, rating, w);
-
     if (rating === RATING.AGAIN) {
       c.lapses = (c.lapses || 0) + 1;
       c.s = nextForgetStability(c.d, c.s, r, w);
       c.state = STATE.RELEARNING;
-      c.due = now + 10 * MIN_MS;
+      c.due = startOfTomorrow(now);
     } else {
       c.s = elapsedDays < 1
         ? shortTermStability(c.s, rating, w)
@@ -181,11 +218,6 @@ export function schedule(card, rating, now = Date.now(), opts = {}) {
       c.state = STATE.REVIEW;
       c.due = now + ivl * DAY_MS;
     }
-  }
-
-  // Rotate training mode on successful recall to break fixed-cue dependency
-  if (rating >= RATING.GOOD) {
-    c.modeIdx = ((c.modeIdx || 0) + 1) % 4;
   }
   return c;
 }
@@ -205,97 +237,58 @@ export function formatInterval(ms) {
 export function previewRatings(card, now = Date.now(), opts = {}) {
   const out = {};
   for (const r of [RATING.AGAIN, RATING.HARD, RATING.GOOD, RATING.EASY]) {
+    if (r === RATING.AGAIN) {
+      out[r] = '明天必拼';
+      continue;
+    }
     const next = schedule(card, r, now, opts);
     out[r] = formatInterval(next.due - now);
   }
   return out;
 }
 
-export function isLeech(card) {
-  return (card?.lapses || 0) >= 3;
-}
-
 /**
- * Mastery stage:
- * 'new' | 'learning' | 'passive' (stability >= 10d or known) | 'active' (passive + spoken/output >= 1)
+ * Build today's exact study plan:
+ *  - spellDue: Yesterday's wrong words locked for mandatory spelling FIRST!
+ *  - reviewDue: Other FSRS-5 due reviews sorted by lowest retrievability
+ *  - newToday: Remaining new words needed to hit today's fixed 30-35 daily quota
  */
-export function masteryStage(card) {
-  if (!card || card.state === STATE.NEW && !card.known) return 'new';
-  const isConsolidated = card.known || (card.state === STATE.REVIEW && card.s >= 10);
-  if (isConsolidated && ((card.spoken || 0) >= 1 || (card.output || 0) >= 1)) return 'active';
-  if (isConsolidated) return 'passive';
-  return 'learning';
-}
-
-/**
- * Build a calm, anti-burnout micro-session queue (default 10 cards).
- * Balances due reviews (lowest retrievability first) + fresh words from active deck.
- */
-export function buildSessionQueue(wordIds, cardMap, now = Date.now(), opts = {}) {
-  const sessionSize = opts.sessionSize ?? 10;
-  const maxNewInSession = opts.maxNew ?? 5;
-  const mode = opts.mode ?? 'mixed'; // 'mixed' | 'review' | 'new' | 'leech' | 'spoken_upgrade'
-
-  const due = [];
+export function buildDailyPlan(allWordIds, cardMap, todayNewDone, dailyGoal = 32, now = Date.now()) {
+  const spellDue = [];
+  const reviewDue = [];
   const fresh = [];
-  const leeches = [];
-  const upgrade = [];
+  const spellTomorrow = [];
 
-  for (const id of wordIds) {
+  for (const id of allWordIds) {
     const c = cardMap[id];
-    if (!c || (c.state === STATE.NEW && !c.known)) {
+    if (!c || c.state === STATE.NEW) {
       fresh.push(id);
       continue;
     }
-    if (c.known && c.due === 0) continue;
-
-    if (isLeech(c)) leeches.push({ id, lapses: c.lapses, due: c.due });
-    if (masteryStage(c) === 'passive') upgrade.push({ id, s: c.s });
-
-    if (c.due <= now) {
+    if (isDueForMandatorySpell(c, now)) {
+      spellDue.push({ id, lapses: c.lapses || 1, last: c.last || 0 });
+      continue;
+    }
+    if (isScheduledSpellTomorrow(c, now)) {
+      spellTomorrow.push(id);
+    }
+    if (c.due > 0 && c.due <= now) {
       const elapsed = c.last > 0 ? Math.max(0, (now - c.last) / DAY_MS) : 0;
       const r = c.s > 0 ? retrievability(elapsed, c.s) : 0;
-      due.push({ id, r, due: c.due, isLearning: c.state === STATE.LEARNING || c.state === STATE.RELEARNING });
+      reviewDue.push({ id, r });
     }
   }
 
-  // Sort learning cards first, then lowest retrievability (most urgent to rescue)
-  due.sort((a, b) => {
-    if (a.isLearning !== b.isLearning) return a.isLearning ? -1 : 1;
-    return a.r - b.r;
-  });
+  spellDue.sort((a, b) => b.lapses - a.lapses || a.last - b.last);
+  reviewDue.sort((a, b) => a.r - b.r);
 
-  if (mode === 'review') {
-    return due.slice(0, sessionSize).map(x => x.id);
-  }
-  if (mode === 'new') {
-    return fresh.slice(0, sessionSize);
-  }
-  if (mode === 'leech') {
-    leeches.sort((a, b) => b.lapses - a.lapses);
-    return leeches.slice(0, sessionSize).map(x => x.id);
-  }
-  if (mode === 'spoken_upgrade') {
-    return upgrade.slice(0, sessionSize).map(x => x.id);
-  }
+  const remainNew = Math.max(0, dailyGoal - todayNewDone);
+  const newToday = fresh.slice(0, remainNew);
 
-  // Mixed anti-burnout mode: reserve room for new words when backlog exists,
-  // and fill the full sessionSize with fresh words when due reviews are few.
-  const takeDue = Math.min(due.length, Math.max(sessionSize - maxNewInSession, sessionSize - fresh.length));
-  const selectedDue = due.slice(0, takeDue).map(x => x.id);
-  const remain = sessionSize - selectedDue.length;
-  const newAllowance = due.length > 0 ? Math.min(remain, maxNewInSession) : remain;
-  const selectedNew = fresh.slice(0, newAllowance);
-  let queue = [...selectedDue, ...selectedNew];
-
-  // If still short and more due cards remain, fill from due; else fill from fresh
-  if (queue.length < sessionSize && due.length > selectedDue.length) {
-    const extra = due.slice(selectedDue.length, selectedDue.length + (sessionSize - queue.length)).map(x => x.id);
-    queue = [...queue, ...extra];
-  }
-  if (queue.length < sessionSize && fresh.length > selectedNew.length) {
-    const extra = fresh.slice(selectedNew.length, selectedNew.length + (sessionSize - queue.length));
-    queue = [...queue, ...extra];
-  }
-  return queue;
+  return {
+    spellDue: spellDue.map(x => x.id),
+    reviewDue: reviewDue.map(x => x.id),
+    newToday,
+    spellTomorrow
+  };
 }

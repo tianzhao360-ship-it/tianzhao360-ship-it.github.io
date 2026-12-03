@@ -1,48 +1,47 @@
 /**
- * Unified Multi-Source Audio, Recording & Speech Recognition Engine
- * Priority for CET-6:
- *   1. Real pre-generated neural MP3s (same-origin /cet6/audio/ on GitHub Pages, or full URL locally)
- *   2. Youdao real human pronunciation (US type=2 / UK type=1)
- *   3. System Web Speech API (prefers Premium/Enhanced/Natural US/UK voices)
- * Also supports:
- *   - Web Speech API SpeechRecognition for real-time shadowing transcript
- *   - MediaRecorder for recording & playing back the learner's own voice
+ * 100% Real American Human Audio Engine (ZERO robotic browser TTS!)
+ *
+ * Audio priority:
+ *   1. Bundled Aliyun qwen3-tts-flash native American female voice (Jennifer) .m4a clips
+ *      located at ./audio/w-<slug>.m4a and ./audio/s-<slug>.m4a
+ *   2. Local zero-config companion proxy (/api/tts) when running locally on Mac (auto-uses
+ *      ~/.dsh/.credentials.yaml ALIYUN_API_KEY and caches new Jennifer clips on disk!)
+ *   3. Real American human dictionary recording (Youdao US human voice type=2) for any word
+ *      outside the pre-bundled .m4a range.
+ *
+ * Also provides subtle tactile Web Audio feedback sounds (soft key tick, chime, gentle error thud).
  */
 
-const REMOTE_AUDIO_BASE = 'https://tianzhao360-ship-it.github.io/cet6/audio/';
-
-function audioBase() {
-  if (typeof location !== 'undefined' && /tianzhao360-ship-it\.github\.io/i.test(location.hostname)) {
-    return '/cet6/audio/';
-  }
-  return REMOTE_AUDIO_BASE;
+function safeSlug(word) {
+  return String(word || '').toLowerCase().replace(/[^a-z0-9_-]/g, '_');
 }
 
-function wordAudioKey(word) {
-  return 'w-' + word.toLowerCase().replace(/’/g, "'").replace(/'/g, '_').replace(/é/g, 'e');
-}
-
-function collAudioKey(word) {
-  return 'c-' + word.toLowerCase().replace(/’/g, "'").replace(/'/g, '_').replace(/é/g, 'e');
-}
-
-export class AudioEngine {
+export class AmericanAudioEngine {
   constructor(getCfg) {
     this.getCfg = getCfg;
     this.el = typeof Audio !== 'undefined' ? new Audio() : null;
     if (this.el) this.el.preload = 'auto';
+    this.manifest = new Set();
+    this.localProxyReady = false;
     this.seq = 0;
     this.timer = null;
-    this.voices = [];
-    this.recognition = null;
-    this.mediaRecorder = null;
-    this.recordedUrl = null;
+    this.actx = null;
+  }
 
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      const loadV = () => { this.voices = window.speechSynthesis.getVoices() || []; };
-      loadV();
-      window.speechSynthesis.onvoiceschanged = loadV;
+  setManifest(keys = []) {
+    this.manifest = new Set(keys);
+  }
+
+  async detectLocalProxy() {
+    if (typeof location === 'undefined') return false;
+    if (!/^(localhost|127\.0\.0\.1)$/i.test(location.hostname)) return false;
+    try {
+      const r = await fetch('/api/health', { cache: 'no-store' });
+      this.localProxyReady = r.ok;
+    } catch {
+      this.localProxyReady = false;
     }
+    return this.localProxyReady;
   }
 
   stop() {
@@ -52,232 +51,146 @@ export class AudioEngine {
       this.el.onended = this.el.onerror = this.el.onplaying = null;
       try { this.el.pause(); } catch {}
     }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try { window.speechSynthesis.cancel(); } catch {}
-    }
   }
 
-  pickVoice(lang = 'en-US') {
-    if (!this.voices.length && typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      this.voices = window.speechSynthesis.getVoices() || [];
-    }
-    const prefix = lang.slice(0, 2).toLowerCase();
-    const region = lang.toLowerCase();
-    const matches = this.voices.filter(v => (v.lang || '').toLowerCase().startsWith(region))
-      .concat(this.voices.filter(v => (v.lang || '').toLowerCase().startsWith(prefix)));
-    const good = /Premium|Enhanced|Natural|Neural|Samantha|Ava|Zoe|Daniel|Google US|Google UK/i;
-    return matches.find(v => good.test(v.name)) || matches[0] || null;
-  }
-
-  speakTTS(text, lang = 'en-US', rate = null) {
+  playUrl(url, rate = 1.0) {
     return new Promise(resolve => {
-      const my = this.seq;
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-        resolve(false);
-        return;
-      }
-      const cfg = this.getCfg();
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = lang;
-      const v = this.pickVoice(lang);
-      if (v) u.voice = v;
-      u.rate = rate ?? (lang.startsWith('zh') ? 1.05 : cfg.rate || 1.0);
-      let done = false;
-      const finish = () => { if (!done) { done = true; resolve(true); } };
-      u.onend = finish;
-      u.onerror = finish;
-      // Safety timeout in case Safari speechSynthesis hangs
-      const maxMs = Math.max(4500, text.length * 160);
-      this.timer = setTimeout(finish, maxMs);
-      if (my !== this.seq) return finish();
-      window.speechSynthesis.speak(u);
-    });
-  }
-
-  playUrl(url, rate = null) {
-    return new Promise(resolve => {
-      const my = this.seq;
       if (!this.el) return resolve(false);
-      const cfg = this.getCfg();
-      let settled = false;
-      const done = ok => {
-        if (settled) return;
-        settled = true;
+      const my = this.seq;
+      let done = false;
+      const finish = ok => {
+        if (done) return;
+        done = true;
         clearTimeout(this.timer);
         if (this.el) this.el.onended = this.el.onerror = this.el.onplaying = null;
         resolve(ok);
       };
       this.el.onplaying = () => clearTimeout(this.timer);
-      this.el.onended = () => done(my === this.seq);
-      this.el.onerror = () => done(false);
+      this.el.onended = () => finish(my === this.seq);
+      this.el.onerror = () => finish(false);
       this.el.src = url;
-      const r = rate ?? (cfg.rate || 1.0);
-      this.el.defaultPlaybackRate = r;
-      this.el.playbackRate = r;
-      this.timer = setTimeout(() => done(false), 4500);
+      this.el.defaultPlaybackRate = rate;
+      this.el.playbackRate = rate;
+      this.timer = setTimeout(() => finish(false), 6000);
       const p = this.el.play();
-      if (p && p.catch) p.catch(() => done(false));
+      if (p && p.catch) p.catch(() => finish(false));
     });
+  }
+
+  hasSentenceAudio(wordObj) {
+    if (!wordObj) return false;
+    const key = `s-${safeSlug(wordObj.w)}`;
+    return this.manifest.has(key) || this.localProxyReady;
   }
 
   async playWord(wordObj, opts = {}) {
     this.stop();
     const my = this.seq;
-    const cfg = this.getCfg();
-    const rate = opts.rate ?? cfg.rate ?? 1.0;
     const text = typeof wordObj === 'string' ? wordObj : wordObj.w;
-    const isCet = typeof wordObj === 'object' && wordObj.id?.startsWith('c:');
-    const base = audioBase();
-
+    if (!text) return false;
+    const rate = opts.rate ?? this.getCfg().rate ?? 1.0;
+    const key = `w-${safeSlug(text)}`;
     const urls = [];
-    if (isCet && cfg.accent !== 'uk') {
-      urls.push(`${base}${encodeURIComponent(wordAudioKey(text))}.mp3`);
-    }
-    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-      const yType = cfg.accent === 'uk' ? 1 : 2;
-      urls.push(`https://dict.youdao.com/dictvoice?type=${yType}&audio=${encodeURIComponent(text)}`);
-    }
 
-    for (const url of urls) {
+    // 1. Pre-generated Aliyun Jennifer American human .m4a
+    if (this.manifest.has(key)) {
+      urls.push(`./audio/${encodeURIComponent(key)}.m4a`);
+    }
+    // 2. Local companion Aliyun Jennifer on-the-fly cache
+    if (this.localProxyReady) {
+      urls.push(`/api/tts?key=${encodeURIComponent(key)}&text=${encodeURIComponent(text)}`);
+    }
+    // 3. Real American human dictionary recording (Youdao US type=2)
+    urls.push(`https://dict.youdao.com/dictvoice?type=2&audio=${encodeURIComponent(text)}`);
+
+    for (const u of urls) {
       if (my !== this.seq) return false;
-      const ok = await this.playUrl(url, rate);
+      const ok = await this.playUrl(u, rate);
       if (ok) return true;
     }
-    if (my !== this.seq) return false;
-    return this.speakTTS(text, cfg.accent === 'uk' ? 'en-GB' : 'en-US', rate);
+    return false;
   }
 
-  async playCollocation(wordObj, opts = {}) {
+  async playSentence(wordObj, opts = {}) {
     this.stop();
     const my = this.seq;
-    const cfg = this.getCfg();
-    const rate = opts.rate ?? cfg.rate ?? 1.0;
-    const col = wordObj.col || wordObj.w;
-    if (wordObj.id?.startsWith('c:') && wordObj.col) {
-      const ok = await this.playUrl(`${audioBase()}${encodeURIComponent(collAudioKey(wordObj.w))}.mp3`, rate);
-      if (ok || my !== this.seq) return ok;
+    if (!wordObj || !wordObj.en) return false;
+    const rate = opts.rate ?? this.getCfg().rate ?? 1.0;
+    const key = `s-${safeSlug(wordObj.w)}`;
+    const urls = [];
+
+    if (this.manifest.has(key)) {
+      urls.push(`./audio/${encodeURIComponent(key)}.m4a`);
     }
-    if (my !== this.seq) return false;
-    return this.speakTTS(col, cfg.accent === 'uk' ? 'en-GB' : 'en-US', rate);
+    if (this.localProxyReady) {
+      urls.push(`/api/tts?key=${encodeURIComponent(key)}&text=${encodeURIComponent(wordObj.en)}`);
+    }
+
+    for (const u of urls) {
+      if (my !== this.seq) return false;
+      const ok = await this.playUrl(u, rate);
+      if (ok) return true;
+    }
+    return false;
   }
 
-  async playSentence(wordObj, customText = '', opts = {}) {
-    this.stop();
-    const my = this.seq;
-    const cfg = this.getCfg();
-    const rate = opts.rate ?? cfg.rate ?? 1.0;
+  /* ---------- Tactile UI Micro-Sounds (NOT speech TTS) ---------- */
 
-    if (!customText && wordObj.sk) {
-      const ok = await this.playUrl(`${audioBase()}${encodeURIComponent(wordObj.sk)}.mp3`, rate);
-      if (ok || my !== this.seq) return ok;
-    }
-    if (my !== this.seq) return false;
-    const text = (customText || wordObj.sen || wordObj.w || '').replace(/\[([^\]]+)\]/g, '$1');
-    return this.speakTTS(text, cfg.accent === 'uk' ? 'en-GB' : 'en-US', rate);
+  _audioCtx() {
+    if (!this.getCfg().keySound || typeof window === 'undefined') return null;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    if (!this.actx) this.actx = new AC();
+    if (this.actx.state === 'suspended') this.actx.resume().catch(() => {});
+    return this.actx;
   }
 
-  async speakChinese(text) {
-    this.stop();
-    return this.speakTTS(text, 'zh-CN', 1.05);
+  playTick() {
+    const ac = this._audioCtx();
+    if (!ac) return;
+    const t = ac.currentTime;
+    const osc = ac.createOscillator();
+    const gain = ac.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(620, t);
+    osc.frequency.exponentialRampToValueAtTime(220, t + 0.025);
+    gain.gain.setValueAtTime(0.045, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.028);
+    osc.connect(gain).connect(ac.destination);
+    osc.start(t);
+    osc.stop(t + 0.03);
   }
 
-  supportsSpeechRecognition() {
-    return typeof window !== 'undefined' && Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+  playSuccess() {
+    const ac = this._audioCtx();
+    if (!ac) return;
+    const t = ac.currentTime;
+    [523.25, 659.25].forEach((freq, i) => {
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t + i * 0.065);
+      gain.gain.setValueAtTime(0.055, t + i * 0.065);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + i * 0.065 + 0.16);
+      osc.connect(gain).connect(ac.destination);
+      osc.start(t + i * 0.065);
+      osc.stop(t + i * 0.065 + 0.17);
+    });
   }
 
-  /**
-   * Start simultaneous SpeechRecognition + MediaRecorder (so learner gets instant transcript AND voice playback).
-   */
-  async startSpeakingCapture({ onInterim, onFinal, onError, onAudioReady }) {
-    this.stopSpeakingCapture();
-    const SR = typeof window !== 'undefined' ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null;
-
-    // 1. Optional audio recording for self-playback comparison
-    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        this._stream = stream;
-        const chunks = [];
-        this.mediaRecorder = new MediaRecorder(stream);
-        this.mediaRecorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
-        this.mediaRecorder.onstop = () => {
-          if (this.recordedUrl) URL.revokeObjectURL(this.recordedUrl);
-          if (chunks.length) {
-            const blob = new Blob(chunks, { type: this.mediaRecorder.mimeType || 'audio/webm' });
-            this.recordedUrl = URL.createObjectURL(blob);
-            if (onAudioReady) onAudioReady(this.recordedUrl);
-          }
-          stream.getTracks().forEach(t => t.stop());
-        };
-        this.mediaRecorder.start();
-      } catch {
-        // Microphone denied or unavailable; SpeechRecognition error handler will report
-      }
-    }
-
-    // 2. Real-time browser SpeechRecognition
-    if (!SR) {
-      if (onError) onError('当前浏览器不支持实时语音识别（建议用 Safari / Chrome / EGO Lite，或直接打字提交评测）。');
-      return false;
-    }
-
-    const rec = new SR();
-    const cfg = this.getCfg();
-    rec.lang = cfg.accent === 'uk' ? 'en-GB' : 'en-US';
-    rec.interimResults = true;
-    rec.continuous = false;
-    rec.maxAlternatives = 1;
-
-    let finalText = '';
-    rec.onresult = e => {
-      let interim = '';
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        const t = e.results[i][0].transcript;
-        if (e.results[i].isFinal) finalText += (finalText ? ' ' : '') + t;
-        else interim += t;
-      }
-      if (onInterim) onInterim((finalText + ' ' + interim).trim());
-    };
-    rec.onerror = e => {
-      const msg = e.error === 'not-allowed'
-        ? '麦克风权限未开启，请在浏览器地址栏允许麦克风访问。'
-        : e.error === 'no-speech'
-        ? '没有检测到声音，请靠近麦克风重试。'
-        : `语音识别中断（${e.error}）`;
-      if (onError) onError(msg);
-    };
-    rec.onend = () => {
-      if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
-        try { this.mediaRecorder.stop(); } catch {}
-      }
-      if (onFinal) onFinal(finalText.trim());
-    };
-    this.recognition = rec;
-    try {
-      rec.start();
-      return true;
-    } catch (err) {
-      if (onError) onError('无法启动麦克风：' + err.message);
-      return false;
-    }
-  }
-
-  stopSpeakingCapture() {
-    if (this.recognition) {
-      try { this.recognition.stop(); } catch {}
-      this.recognition = null;
-    }
-    if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
-      try { this.mediaRecorder.stop(); } catch {}
-    }
-  }
-
-  playOwnRecording() {
-    if (!this.recordedUrl || !this.el) return false;
-    this.stop();
-    this.el.src = this.recordedUrl;
-    this.el.playbackRate = 1.0;
-    this.el.play().catch(() => {});
-    return true;
+  playError() {
+    const ac = this._audioCtx();
+    if (!ac) return;
+    const t = ac.currentTime;
+    const osc = ac.createOscillator();
+    const gain = ac.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(190, t);
+    osc.frequency.exponentialRampToValueAtTime(125, t + 0.14);
+    gain.gain.setValueAtTime(0.065, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+    osc.connect(gain).connect(ac.destination);
+    osc.start(t);
+    osc.stop(t + 0.16);
   }
 }

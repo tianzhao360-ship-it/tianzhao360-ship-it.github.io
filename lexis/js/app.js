@@ -1,16 +1,24 @@
 /**
- * 活词 Lexis — Main Application Coordinator
- * Loads unified 6,626-word corpora, wires FSRS-5 + 4-Mode Study + Speaking Lab + Radio + Analytics + Modals.
+ * 活词 Lexis v2 — Pure Vocabulary Mastery App
+ * Zero bloat: ONLY fixed daily 30-35 new words + FSRS-5 forgetting curve +
+ * Next-Day Mandatory Spelling Lock for wrong words + 100% Real American Human Audio + Liquid Glass UI.
  */
 
-import { buildSessionQueue, STATE } from './fsrs.js';
+import {
+  RATING,
+  STATE,
+  previewRatings,
+  isDueForMandatorySpell,
+  isScheduledSpellTomorrow
+} from './fsrs.js';
 import { LexisStore, todayKey } from './store.js';
-import { AudioEngine } from './audio.js';
-import { AI_PROVIDERS, hasAiConfigured } from './ai.js';
-import { stripBrackets } from './linguistics.js';
-import { createStudyController, renderConnectedSentenceHtml } from './study_view.js';
-import { createSpeakController } from './speak_view.js';
-import { createRadioController, createLibraryController } from './radio_library_view.js';
+import { AmericanAudioEngine } from './audio.js';
+
+const THEMES = [
+  { id: 'abyss', name: '极光深海', bg: '#070B14' },
+  { id: 'dusk',  name: '暮霭紫霞', bg: '#120916' },
+  { id: 'mist',  name: '晨雾琉璃', bg: '#EAF0F8' }
+];
 
 function esc(s) {
   return String(s ?? '')
@@ -20,104 +28,110 @@ function esc(s) {
     .replace(/"/g, '&quot;');
 }
 
+function highlightTargetInSentence(sentence, targetWord) {
+  if (!sentence) return '';
+  const safe = esc(sentence);
+  const stem = targetWord.slice(0, Math.max(4, targetWord.length - 2)).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`\\b(${stem}[a-z']*)\\b`, 'i');
+  return safe.replace(re, '<mark>$1</mark>');
+}
+
+function seededChoices(target, allWords, seedStr) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < seedStr.length; i++) {
+    h ^= seedStr.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const rng = () => {
+    h += 0x6D2B79F5;
+    let t = Math.imul(h ^ (h >>> 15), 1 | h);
+    t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+
+  const samePos = [];
+  const other = [];
+  for (const w of allWords) {
+    if (w.id === target.id || w.zh === target.zh) continue;
+    if (w.pos === target.pos) {
+      const lenDiff = Math.abs(w.w.length - target.w.length);
+      const initBonus = w.w[0]?.toLowerCase() === target.w[0]?.toLowerCase() ? 1.8 : 0;
+      samePos.push({ w, s: initBonus - lenDiff * 0.2 + rng() * 3 });
+    } else {
+      other.push({ w, s: rng() });
+    }
+  }
+  samePos.sort((a, b) => b.s - a.s);
+  const picked = [];
+  const usedZh = new Set([target.zh]);
+  for (const cand of [...samePos, ...other]) {
+    if (picked.length >= 3) break;
+    if (usedZh.has(cand.w.zh)) continue;
+    usedZh.add(cand.w.zh);
+    picked.push(cand.w);
+  }
+  const list = [target, ...picked];
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list;
+}
+
+/* ---------- State ---------- */
+
 const store = new LexisStore();
-const audio = new AudioEngine(() => store.state.cfg);
+const audio = new AmericanAudioEngine(() => store.state.cfg);
 
-const data = {
-  cet6: null,
-  spoken: null,
-  grammar: null
-};
-
-const wordById = new Map();
-const cetByWord = new Map();
-const spokenByWord = new Map();
+let vocab = { meta: {}, words: [] };
+let wordById = new Map();
+let allIds = [];
 let activeTab = 'today';
 
-const ctx = {
-  store,
-  audio,
-  data,
-  get activeTab() { return activeTab; },
-  lookupMaps: { cetByWord, spokenByWord, dictMap: {} },
-  getWordById(id) {
-    return wordById.get(id) || store.state.customWords.find(w => w.id === id) || null;
-  },
-  getActiveDeckWordIds() {
-    const cfg = store.state.cfg;
-    if (cfg.deck === 'cet6') {
-      const list = cfg.cetVol === 'all'
-        ? data.cet6.words
-        : data.cet6.words.filter(w => w.v === Number(cfg.cetVol));
-      return list.map(w => w.id);
-    }
-    if (cfg.deck === 'spoken') {
-      const list = cfg.spokenGroup === 'all'
-        ? data.spoken.words
-        : data.spoken.words.filter(w => w.g === cfg.spokenGroup);
-      return list.map(w => w.id);
-    }
-    return store.state.customWords.map(w => w.id);
-  },
-  getPoolForWord(w) {
-    if (w.id.startsWith('c:')) return data.cet6.words;
-    if (w.id.startsWith('s:')) return data.spoken.words;
-    return data.cet6.words;
-  },
-  getActiveDeckStats() {
-    return store.getDeckStats(this.getActiveDeckWordIds());
-  },
-  buildQueueForActiveDeck(modeType = 'mixed', customSize = null) {
-    const ids = this.getActiveDeckWordIds();
-    const size = customSize ?? store.state.cfg.sessionSize ?? 10;
-    const queue = buildSessionQueue(ids, store.state.cards, Date.now(), {
-      sessionSize: size,
-      maxNew: Math.min(size, Math.max(3, Math.round(size / 2))),
-      mode: modeType
-    });
-    if (!queue.length && modeType === 'review') {
-      return buildSessionQueue(ids, store.state.cards, Date.now(), { sessionSize: size, mode: 'mixed' });
-    }
-    return queue;
-  },
-  searchAllWords(q, limit = 30) {
-    const low = q.toLowerCase();
-    const out = [];
-    for (const w of [...store.state.customWords, ...data.cet6.words, ...data.spoken.words]) {
-      if (w.w.toLowerCase().includes(low) || (w.zh && w.zh.toLowerCase().includes(low))) {
-        out.push(w);
-        if (out.length >= limit) break;
-      }
-    }
-    return out;
-  },
-  switchTab,
-  toast,
-  openModal,
-  closeModal,
-  isModalOpen: () => document.getElementById('modalBackdrop')?.classList.contains('open'),
-  openWordLookupModal,
-  openWordDetailModal,
-  openGrammarModal,
-  openSettingsModal,
-  openSpeakLabWithWord: id => ctx.speak.openWithWord(id),
-  openRoleplayWithWords: ids => ctx.speak.openRoleplayWithWords(ids)
+const bookUi = {
+  sub: 'days',     // 'days' | 'wrong' | 'star'
+  day: 1,
+  query: ''
 };
 
-ctx.study = createStudyController(ctx);
-ctx.speak = createSpeakController(ctx);
-ctx.radio = createRadioController(ctx);
-ctx.library = createLibraryController(ctx);
+// Active study session
+const sess = {
+  active: false,
+  queue: [],       // [{ id, kind: 'spell_lock' | 'review' | 'new' }]
+  idx: 0,
+  totalInitial: 0,
+  doneIds: [],
+  wrongIds: [],
+  revealed: false,
+  quizMode: 'choice', // 'choice' | 'flash' | 'spell'
+  selectedId: null,
+  // Spelling state
+  spellVal: '',
+  spellStatus: null, // null | 'wrong' | 'pass' | 'peeked'
+  spellMistakes: 0
+};
 
-/* ---------- Theme, Toast & Modal ---------- */
+/* ---------- Theme, Sheen, Toast & Modal ---------- */
 
 function applyTheme() {
-  const th = store.state.cfg.theme || 'paper';
-  document.documentElement.dataset.theme = th;
+  const th = THEMES.find(t => t.id === store.state.cfg.theme) || THEMES[0];
+  document.documentElement.dataset.theme = th.id;
   const meta = document.getElementById('metaTheme');
-  if (meta) meta.content = th === 'ink' ? '#13171C' : '#F5F0E6';
-  const btn = document.getElementById('btnThemeToggle');
-  if (btn) btn.textContent = th === 'ink' ? '晨纸' : '静夜';
+  if (meta) meta.content = th.bg;
+  const btn = document.getElementById('btnCycleTheme');
+  if (btn) btn.textContent = th.name;
+}
+
+function wireGlassPointerSheen() {
+  document.addEventListener('pointermove', e => {
+    const card = e.target.closest?.('.glass');
+    if (!card) return;
+    const r = card.getBoundingClientRect();
+    const x = ((e.clientX - r.left) / Math.max(1, r.width)) * 100;
+    const y = ((e.clientY - r.top) / Math.max(1, r.height)) * 100;
+    card.style.setProperty('--mx', `${x.toFixed(1)}%`);
+    card.style.setProperty('--my', `${y.toFixed(1)}%`);
+  }, { passive: true });
 }
 
 let toastTimer = null;
@@ -127,7 +141,7 @@ function toast(msg) {
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 2400);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2300);
 }
 
 function openModal(html, onMount) {
@@ -143,629 +157,1048 @@ function closeModal() {
   document.getElementById('modalBackdrop')?.classList.remove('open');
 }
 
-/* ---------- Tab Routing ---------- */
+function isModalOpen() {
+  return document.getElementById('modalBackdrop')?.classList.contains('open');
+}
+
+/* ---------- Navigation ---------- */
 
 function switchTab(tab) {
-  if (activeTab === 'radio' && tab !== 'radio') ctx.radio.stopRadio();
   activeTab = tab;
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.getElementById(`view-${tab}`)?.classList.add('active');
-  document.querySelectorAll('[data-tab]').forEach(b => {
+  document.querySelectorAll('.dock-btn[data-tab]').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === tab);
   });
-  if (tab === 'today') renderTodayView();
-  else if (tab === 'study') ctx.study.render();
-  else if (tab === 'speak') ctx.speak.render();
-  else if (tab === 'radio') ctx.radio.render();
-  else if (tab === 'library') ctx.library.render();
+  if (tab === 'today') renderToday();
+  else if (tab === 'book') renderBook();
+  else if (tab === 'stats') renderStats();
 }
 
-/* ---------- View 1: Today Dashboard ---------- */
+/* ---------- Study Session Flow ---------- */
 
-function renderTodayView() {
+function startDailySession(onlyMode = 'all', customList = null) {
+  const plan = store.getDailyPlan(allIds);
+  let queue = [];
+
+  if (customList) {
+    queue = customList.map(item => (typeof item === 'string' ? { id: item, kind: 'spell_lock' } : item));
+  } else if (onlyMode === 'spell_only') {
+    queue = plan.spellDue.map(id => ({ id, kind: 'spell_lock' }));
+  } else if (onlyMode === 'review_only') {
+    queue = [
+      ...plan.spellDue.map(id => ({ id, kind: 'spell_lock' })),
+      ...plan.reviewDue.map(id => ({ id, kind: 'review' }))
+    ];
+  } else {
+    // Default daily loop: Yesterday's wrong words (MANDATORY SPELL) -> FSRS due -> Today's fixed 30-35 new words
+    queue = [
+      ...plan.spellDue.map(id => ({ id, kind: 'spell_lock' })),
+      ...plan.reviewDue.map(id => ({ id, kind: 'review' })),
+      ...plan.newToday.map(id => ({ id, kind: 'new' }))
+    ];
+  }
+
+  if (!queue.length) {
+    toast('今日任务已全部完成！可在词本里加练或预习明天新词');
+    return;
+  }
+
+  sess.active = true;
+  sess.queue = queue;
+  sess.totalInitial = queue.length;
+  sess.idx = 0;
+  sess.doneIds = [];
+  sess.wrongIds = [];
+  resetCardUi();
+  switchTab('today');
+  autoSpeakCurrent();
+}
+
+function resetCardUi() {
+  sess.revealed = false;
+  sess.selectedId = null;
+  sess.spellVal = '';
+  sess.spellStatus = null;
+  sess.spellMistakes = 0;
+}
+
+function currentEntry() {
+  if (!sess.active || sess.idx >= sess.queue.length) return null;
+  return sess.queue[sess.idx];
+}
+
+function autoSpeakCurrent() {
+  const entry = currentEntry();
+  if (!entry || !store.state.cfg.autoPlay) return;
+  const w = wordById.get(entry.id);
+  if (w) audio.playWord(w);
+}
+
+function rateCard(rating, fromSpellPass = false) {
+  const entry = currentEntry();
+  if (!entry) return;
+  audio.stop();
+  store.recordReview(entry.id, rating, Date.now(), { fromSpellPass });
+
+  if (rating === RATING.AGAIN) {
+    if (!sess.wrongIds.includes(entry.id)) sess.wrongIds.push(entry.id);
+    // Re-insert 3 steps later inside this same session so learner fixes it now AND must spell it tomorrow
+    const insertPos = Math.min(sess.queue.length, sess.idx + 3);
+    sess.queue.splice(insertPos, 0, { id: entry.id, kind: entry.kind === 'spell_lock' ? 'spell_lock' : 'review' });
+  } else {
+    if (!sess.doneIds.includes(entry.id)) sess.doneIds.push(entry.id);
+  }
+
+  sess.idx++;
+  resetCardUi();
+  renderToday();
+  if (sess.idx < sess.queue.length) autoSpeakCurrent();
+}
+
+function submitSpellAttempt(entry, w) {
+  const val = sess.spellVal.trim();
+  if (!val) return;
+  if (val.toLowerCase() === w.w.toLowerCase()) {
+    audio.playSuccess();
+    sess.spellStatus = 'pass';
+    sess.revealed = true;
+    renderToday();
+    if (store.state.cfg.autoPlay && w.en && audio.hasSentenceAudio(w)) {
+      setTimeout(() => audio.playSentence(w), 240);
+    }
+  } else {
+    audio.playError();
+    sess.spellStatus = 'wrong';
+    sess.spellMistakes++;
+    audio.playWord(w, { rate: 0.85 });
+    renderToday();
+    setTimeout(() => document.getElementById('inpSpell')?.focus(), 30);
+  }
+}
+
+/* ---------- View 1: Today (Dashboard OR Active Study Stage) ---------- */
+
+function renderToday() {
   const el = document.getElementById('view-today');
-  if (!el || !data.cet6) return;
+  if (!el || !vocab.words.length) return;
+
+  if (sess.active) {
+    if (sess.idx >= sess.queue.length) renderSessionDone(el);
+    else renderStudyStage(el);
+    return;
+  }
 
   const cfg = store.state.cfg;
-  const cetIds = data.cet6.words.map(w => w.id);
-  const countdown = store.getCet6Countdown(cetIds);
-  const deckStats = ctx.getActiveDeckStats();
-  const today = store.state.daily[todayKey()] || { reviews: 0, newLearned: 0, spoken: 0, outputs: 0 };
+  const plan = store.getDailyPlan(allIds);
+  const log = store.getTodayLog();
+  const sum = store.getSummary(allIds);
   const streak = store.getStreak();
 
-  const deckName = cfg.deck === 'cet6'
-    ? `六级核心语境${cfg.cetVol === 'all' ? '（全 7 册 · 2,100 词）' : ` · 第 ${Number(cfg.cetVol) + 1} 册`}`
-    : cfg.deck === 'spoken'
-    ? `地道生活口语${cfg.spokenGroup === 'all' ? '（12 场景 · 4,526 词）' : ` · ${cfg.spokenGroup}`}`
-    : `个人生词本（${store.state.customWords.length} 词）`;
+  const newPct = Math.min(100, Math.round((log.newDone / Math.max(1, cfg.dailyGoal)) * 100));
+  const circ = 2 * Math.PI * 40;
+  const dashOffset = circ * (1 - newPct / 100);
+  const totalTodo = plan.spellDue.length + plan.reviewDue.length + plan.newToday.length;
 
   el.innerHTML = `
-    <div class="hero-card">
-      <div class="countdown-strip">
+    <section class="glass glass-panel">
+      ${plan.spellDue.length > 0 ? `
+        <div class="spell-alert-banner">
+          <div>
+            <div style="font-weight:700;color:var(--bad);font-size:14.5px">昨日错词待拼写（${plan.spellDue.length} 词）</div>
+            <div class="subtle" style="margin-top:2px">按遗忘规则已置顶，听美式真人发音拼对后解锁</div>
+          </div>
+          <button class="btn btn-sm btn-primary" id="btnStartSpellNow">立刻拼写</button>
+        </div>
+      ` : ''}
+
+      <div class="hero-grid">
         <div>
-          距六级考试还有 <span class="countdown-days">${countdown.daysLeft}</span> 天 ·
-          六级覆盖 <strong style="font-family:var(--font-mono)">${countdown.coveragePct}%</strong>
+          <div class="row-wrap" style="margin-bottom:8px">
+            <span class="badge badge-accent">六级核心 · 2,345 词</span>
+            <span class="badge">连续 ${streak} 天</span>
+          </div>
+          <div style="font-size:23px;font-weight:750;letter-spacing:-0.02em;line-height:1.25">
+            ${totalTodo > 0 ? `今天还剩 ${totalTodo} 词` : '今日目标已全部达成'}
+          </div>
+          <div class="muted" style="font-size:13.5px;margin-top:6px">
+            每日新词目标 ${cfg.dailyGoal} 词 · 遗忘曲线自动排期
+          </div>
         </div>
-        <button class="btn-ghost btn-sm" style="height:28px;padding:0 8px" id="btnEditExamDate">调整计划</button>
-      </div>
 
-      <div class="row-between" style="align-items:flex-start">
-        <div>
-          <div class="subtle">当前词库 · 连续坚持 ${streak} 天</div>
-          <div style="font-size:19px;font-weight:700;margin-top:2px">${esc(deckName)}</div>
-        </div>
-        <button class="btn btn-secondary btn-sm" id="btnSwitchDeck">切换词库</button>
-      </div>
-
-      <div class="hero-stats">
-        <div class="stat-box">
-          <div class="stat-num" style="color:var(--accent)">${deckStats.dueCount}</div>
-          <div class="stat-label">今日待复习</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-num">${today.reviews}</div>
-          <div class="stat-label">今日已刷词</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-num" style="color:var(--ok)">${today.spoken + today.outputs}</div>
-          <div class="stat-label">口语激活次</div>
+        <div class="ring-wrap" aria-label="今日新词进度">
+          <svg viewBox="0 0 96 96">
+            <circle class="ring-track" cx="48" cy="48" r="40"/>
+            <circle class="ring-fill" cx="48" cy="48" r="40"
+              stroke-dasharray="${circ.toFixed(1)}"
+              stroke-dashoffset="${dashOffset.toFixed(1)}"/>
+          </svg>
+          <div class="ring-center">
+            <span class="ring-num">${log.newDone}/${cfg.dailyGoal}</span>
+            <span class="ring-sub">今日新词</span>
+          </div>
         </div>
       </div>
 
-      <button class="btn btn-primary btn-block" id="btnHeroStart" style="height:50px;font-size:16px">
-        开始一组 ${cfg.sessionSize} 词微课（约 2 分钟）
+      <div class="grid-3" style="margin-bottom:18px">
+        <div class="stat-tile">
+          <div class="stat-val" style="color:${plan.spellDue.length ? 'var(--bad)' : 'var(--ink)'}">${plan.spellDue.length}</div>
+          <div class="stat-lbl">今日必拼错词</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-val" style="color:var(--accent)">${plan.reviewDue.length}</div>
+          <div class="stat-lbl">曲线待复习</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-val" style="color:var(--ok)">${sum.mastered}</div>
+          <div class="stat-lbl">已牢记单词</div>
+        </div>
+      </div>
+
+      <button class="btn btn-primary btn-block" id="btnStartToday" style="height:52px;font-size:16px">
+        ${plan.spellDue.length > 0
+          ? `先拼昨日 ${plan.spellDue.length} 个错词，再背今日新词`
+          : totalTodo > 0
+          ? `开始今日背词（${totalTodo} 词）`
+          : '今日已完成 · 再多背一组 15 词'
+        }
       </button>
 
-      <div class="row-between" style="margin-top:12px">
-        <span class="subtle">FSRS-5 保留率 ${Math.round(cfg.retention * 100)}% · 7,247 真人语音就绪</span>
-        <span class="subtle">${hasAiConfigured(cfg) ? 'AI 外教已连接' : '离线全功能可用'}</span>
+      <div class="row-between" style="margin-top:14px">
+        <span class="subtle">每日新词数：</span>
+        <div class="seg">
+          ${[30, 32, 35].map(n => `
+            <button class="seg-btn ${cfg.dailyGoal === n ? 'active' : ''}" data-goal="${n}">${n} 词/天</button>
+          `).join('')}
+        </div>
       </div>
-    </div>
+    </section>
 
-    <div class="grid-2" style="margin-top:14px">
-      <button class="quick-tile" id="tileReview">
-        <span class="pill pill-accent">抗遗忘</span>
-        <span class="quick-tile-title">极速清复习队列</span>
-        <span class="quick-tile-sub">按 FSRS 危急度抢救 ${deckStats.dueCount} 个将忘词</span>
-      </button>
-      <button class="quick-tile" id="tileSpeakUpgrade">
-        <span class="pill pill-ok">破哑巴英语</span>
-        <span class="quick-tile-title">口语影子跟读</span>
-        <span class="quick-tile-sub">连读标尺 + 逐词打分 + 听自己回放</span>
-      </button>
-      <button class="quick-tile" id="tilePlacement">
-        <span class="pill pill-info">省下几十小时</span>
-        <span class="quick-tile-title">30 秒六级摸底定级</span>
-        <span class="quick-tile-sub">${store.state.placementDone ? '重新评估当前六级词量' : '跳过早已滚瓜烂熟的词'}</span>
-      </button>
-      <button class="quick-tile" id="tileLeech">
-        <span class="pill pill-warn">错词诊所</span>
-        <span class="quick-tile-title">顽固错词脱敏 (${deckStats.leechCount})</span>
-        <span class="quick-tile-sub">专治背了 ≥3 次还是忘的吸血鬼词</span>
-      </button>
-    </div>
-
-    <div class="card" style="margin-top:14px">
-      <div class="card-head">
-        <div class="card-title">比传统背词多走的 3 步闭环</div>
-        <button class="btn-ghost btn-sm" id="btnOpenExtractQuick">去文章抽词 →</button>
+    <section class="glass glass-panel">
+      <div class="row-between" style="margin-bottom:12px">
+        <div style="font-weight:650;font-size:15px">错词次日必拼队列</div>
+        <span class="badge ${plan.spellTomorrow.length ? 'badge-warn' : ''}">明日锁定 ${plan.spellTomorrow.length} 词</span>
       </div>
-      <div class="grid-3" style="font-size:13px">
-        <div class="detail-block" style="padding:11px">
-          <strong>1. 四维反作弊</strong>
-          <div class="subtle" style="margin-top:4px">完形/盲听/搭配/拼写自动轮换，彻底破除固定例句线索依赖</div>
-        </div>
-        <div class="detail-block" style="padding:11px">
-          <strong>2. 听懂连读</strong>
-          <div class="subtle" style="margin-top:4px">自动标出辅音+元音连读与弱读词，打通六级听力与口语节奏</div>
-        </div>
-        <div class="detail-block" style="padding:11px">
-          <strong>3. 强制说出来</strong>
-          <div class="subtle" style="margin-top:4px">每 10 词触发 30 秒微造句与 3 轮带词对话，把死词变活词</div>
-        </div>
+      <div class="muted" style="font-size:13.5px">
+        ${plan.spellTomorrow.length > 0
+          ? `你今天标错的 ${plan.spellTomorrow.length} 个词已进入「次日必拼锁」，明天打开软件会自动排在第一位，听美式真人发音拼出才算过关。`
+          : '背词时凡是点「不认识」或选错的单词，除了当轮回炉，第二天都会自动跳出来让你听音拼写。'
+        }
       </div>
-    </div>
+      ${plan.spellTomorrow.length > 0 ? `
+        <div class="row-wrap" style="margin-top:12px">
+          ${plan.spellTomorrow.slice(0, 8).map(id => {
+            const w = wordById.get(id);
+            return w ? `<button class="badge badge-bad" data-open-word="${esc(w.id)}">${esc(w.w)}</button>` : '';
+          }).join('')}
+          <button class="btn btn-glass btn-sm" id="btnDrillWrongNow">趁热现在先拼一遍</button>
+        </div>
+      ` : ''}
+    </section>
   `;
 
-  el.querySelector('#btnHeroStart')?.addEventListener('click', () => ctx.study.startSession('mixed'));
-  el.querySelector('#tileReview')?.addEventListener('click', () => ctx.study.startSession('review'));
-  el.querySelector('#tileSpeakUpgrade')?.addEventListener('click', () => switchTab('speak'));
-  el.querySelector('#tilePlacement')?.addEventListener('click', openPlacementModal);
-  el.querySelector('#tileLeech')?.addEventListener('click', () => {
-    if (deckStats.leechCount === 0) toast('目前还没有顽固错词，继续保持！');
-    else ctx.study.startSession('leech');
-  });
-  el.querySelector('#btnSwitchDeck')?.addEventListener('click', openDeckSwitcherModal);
-  el.querySelector('#btnEditExamDate')?.addEventListener('click', openSettingsModal);
-  el.querySelector('#btnOpenExtractQuick')?.addEventListener('click', () => {
-    switchTab('library');
-    setTimeout(() => document.querySelector('#view-library [data-sub="extract"]')?.click(), 30);
-  });
-}
-
-/* ---------- Modals: Deck Switcher, Placement Test, Lookup, Grammar, Settings ---------- */
-
-function openDeckSwitcherModal() {
-  const cfg = store.state.cfg;
-  const html = `
-    <div class="row-between" style="margin-bottom:14px">
-      <div class="card-title">选择当前主攻词库</div>
-      <button class="icon-btn" id="btnCloseDeck">关闭</button>
-    </div>
-    <div class="detail-grid">
-      <div class="detail-block">
-        <div class="row-between">
-          <strong>六级核心语境词汇（2,100 词）</strong>
-          <button class="btn btn-primary btn-sm" data-pick-deck="cet6">选为当前</button>
-        </div>
-        <div class="subtle" style="margin:6px 0">7 册 115 主题连贯故事 · 7,247 真人 MP3 语音 · 逐词语法解析</div>
-        <select id="selModalCetVol" class="select" style="margin-top:6px">
-          <option value="all" ${cfg.cetVol === 'all' ? 'selected' : ''}>全部 7 册（按核心高频顺序推进）</option>
-          ${[0, 1, 2, 3, 4, 5, 6].map(v => `<option value="${v}" ${String(cfg.cetVol) === String(v) ? 'selected' : ''}>仅学第 ${v + 1} 册</option>`).join('')}
-        </select>
-      </div>
-
-      <div class="detail-block">
-        <div class="row-between">
-          <strong>地道生活与实战口语（4,526 词）</strong>
-          <button class="btn btn-primary btn-sm" data-pick-deck="spoken">选为当前</button>
-        </div>
-        <div class="subtle" style="margin:6px 0">12 大生活场景 77 细分类目 · 附带母语者真实说法提示</div>
-        <select id="selModalSpGroup" class="select" style="margin-top:6px">
-          <option value="all" ${cfg.spokenGroup === 'all' ? 'selected' : ''}>全部 12 场景</option>
-          ${data.spoken.meta.groups.map(g => `<option value="${esc(g)}" ${cfg.spokenGroup === g ? 'selected' : ''}>${esc(g)}</option>`).join('')}
-        </select>
-      </div>
-
-      <div class="detail-block">
-        <div class="row-between">
-          <strong>个人生词本（${store.state.customWords.length} 词）</strong>
-          <button class="btn btn-secondary btn-sm" data-pick-deck="custom" ${store.state.customWords.length ? '' : 'disabled'}>选为当前</button>
-        </div>
-        <div class="subtle" style="margin-top:4px">来自你的「文章一键抽词」或手动收藏</div>
-      </div>
-    </div>
-  `;
-  openModal(html, sh => {
-    sh.querySelector('#btnCloseDeck')?.addEventListener('click', closeModal);
-    sh.querySelectorAll('[data-pick-deck]').forEach(b => b.addEventListener('click', () => {
-      const deck = b.dataset.pickDeck;
-      const cetVol = sh.querySelector('#selModalCetVol')?.value || 'all';
-      const spokenGroup = sh.querySelector('#selModalSpGroup')?.value || 'all';
-      store.updateCfg({ deck, cetVol, spokenGroup });
-      closeModal();
-      toast('词库已切换');
-      renderTodayView();
-    }));
-  });
-}
-
-function openPlacementModal() {
-  // Sample 15 graded CET-6 words across all 7 volumes (roughly 2 per volume)
-  const samples = [];
-  for (let v = 0; v < 7; v++) {
-    const volWords = data.cet6.words.filter(w => w.v === v);
-    const pickCount = v < 1 ? 3 : 2;
-    for (let k = 0; k < pickCount; k++) {
-      const w = volWords[Math.floor(((k + 0.5) / pickCount) * volWords.length)];
-      if (w) samples.push(w);
+  el.querySelector('#btnStartSpellNow')?.addEventListener('click', () => startDailySession('spell_only'));
+  el.querySelector('#btnStartToday')?.addEventListener('click', () => {
+    if (totalTodo > 0) startDailySession('all');
+    else {
+      // Extra 15 fresh words
+      const extra = allIds.filter(id => !store.state.cards[id] || store.state.cards[id].state === STATE.NEW).slice(0, 15);
+      startDailySession('all', extra.map(id => ({ id, kind: 'new' })));
     }
-  }
-  const checked = new Set();
+  });
+  el.querySelectorAll('[data-goal]').forEach(b => b.addEventListener('click', () => {
+    store.updateCfg({ dailyGoal: Number(b.dataset.goal) });
+    renderToday();
+    toast(`每日固定目标已设为 ${b.dataset.goal} 词`);
+  }));
+  el.querySelector('#btnDrillWrongNow')?.addEventListener('click', () => {
+    startDailySession('all', plan.spellTomorrow.map(id => ({ id, kind: 'spell_lock' })));
+  });
+  el.querySelectorAll('[data-open-word]').forEach(b => b.addEventListener('click', () => {
+    const w = wordById.get(b.dataset.openWord);
+    if (w) openWordModal(w);
+  }));
+}
 
-  function paint(sh) {
-    sh.innerHTML = `
-      <div class="row-between" style="margin-bottom:8px">
-        <div class="card-title">30 秒六级词汇摸底定级</div>
-        <button class="icon-btn" id="btnClosePlace">关闭</button>
-      </div>
-      <p class="subtle" style="margin:0 0 12px">
-        勾选你<strong>不用看例句就能 1 秒说出意思</strong>的词，系统将估算你的当前六级覆盖率，并可一键跳过已熟词。
-      </p>
-      <div class="row-wrap" style="gap:8px;margin-bottom:16px">
-        ${samples.map(w => `
-          <button class="pill ${checked.has(w.id) ? 'pill-ok' : ''}" style="padding:8px 13px;font-size:14px" data-pl-id="${esc(w.id)}">
-            ${checked.has(w.id) ? '✓' : '+'} ${esc(w.w)}
-          </button>
-        `).join('')}
-      </div>
-      <div class="row-between">
-        <span class="subtle">已勾选 ${checked.size} / ${samples.length}</span>
-        <button class="btn btn-primary" id="btnFinishPlace">生成定级结果</button>
+function renderStudyStage(el) {
+  const entry = currentEntry();
+  const w = wordById.get(entry.id);
+  if (!w) return;
+
+  const card = store.getCard(w.id);
+  const cfg = store.state.cfg;
+  const pct = Math.round((sess.idx / Math.max(1, sess.queue.length)) * 100);
+  const isMandatorySpell = entry.kind === 'spell_lock' || sess.quizMode === 'spell';
+  const previews = previewRatings(card, Date.now(), { retention: cfg.retention });
+  const hasSentAudio = audio.hasSentenceAudio(w);
+
+  const kindBadge = entry.kind === 'spell_lock'
+    ? '<span class="badge badge-bad">错词必拼</span>'
+    : entry.kind === 'review'
+    ? '<span class="badge badge-warn">遗忘曲线复习</span>'
+    : '<span class="badge badge-accent">今日新词</span>';
+
+  let cardBody = '';
+
+  if (isMandatorySpell && !sess.revealed) {
+    // Letter-by-letter interactive American dictation & spelling
+    const targetChars = w.w.split('');
+    const typed = sess.spellVal;
+    const slotsHtml = targetChars.map((ch, i) => {
+      const userCh = typed[i] || '';
+      let cls = 'spell-slot';
+      if (i === typed.length) cls += ' cursor';
+      else if (userCh) {
+        if (sess.spellStatus === 'wrong') {
+          cls += userCh.toLowerCase() === ch.toLowerCase() ? ' hit' : ' err';
+        } else {
+          cls += ' hit';
+        }
+      }
+      return `<span class="${cls}">${esc(userCh)}</span>`;
+    }).join('');
+
+    cardBody = `
+      <div style="text-align:center;margin-top:10px">
+        <div style="font-size:21px;font-weight:700">${esc(w.zh)}</div>
+        <div class="ipa-line" style="justify-content:center;margin-top:8px">
+          <span class="badge">${esc(w.pos)}</span>
+          ${w.ipa ? `<span>/${esc(w.ipa)}/</span>` : ''}
+        </div>
+        <div class="row-wrap" style="justify-content:center;margin-top:14px">
+          <button class="audio-chip" id="btnSpPlay1">🔊 美式真人</button>
+          <button class="audio-chip" id="btnSpPlaySlow">0.8x 慢速</button>
+        </div>
+
+        <div class="spell-boxes">${slotsHtml}</div>
+
+        <input id="inpSpell" class="spell-field" type="text"
+          autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+          placeholder="听音输入完整拼写后回车" value="${esc(sess.spellVal)}">
+
+        ${sess.spellStatus === 'wrong' ? `
+          <div style="margin-top:10px;color:var(--bad);font-size:13.5px;font-weight:600">
+            有字母拼错了，标红位置请核对后重试（第 ${sess.spellMistakes} 次）
+          </div>
+        ` : ''}
+
+        <div class="row" style="margin-top:14px">
+          <button class="btn btn-primary" style="flex:1" id="btnSpellCheck">核对拼写</button>
+          <button class="btn btn-glass" id="btnSpellHint">提示 1 字母</button>
+        </div>
+        <div style="margin-top:12px">
+          <button class="subtle" id="btnSpellGiveUp" style="text-decoration:underline">实在想不起来，看答案（明天继续必拼）</button>
+        </div>
       </div>
     `;
-    sh.querySelector('#btnClosePlace')?.addEventListener('click', closeModal);
-    sh.querySelectorAll('[data-pl-id]').forEach(b => b.addEventListener('click', () => {
-      const id = b.dataset.plId;
-      if (checked.has(id)) checked.delete(id); else checked.add(id);
-      paint(sh);
-    }));
-    sh.querySelector('#btnFinishPlace')?.addEventListener('click', () => {
-      const ratio = checked.size / samples.length;
-      const estCet = Math.round(ratio * 2100);
-      const estTotal = Math.round(3200 + ratio * 3300);
-      const advice = ratio >= 0.75
-        ? '基础扎实！建议直接主攻 Vol.5–7 拔高词 + 每天 10 分钟口语影子跟读与 3 轮对话。'
-        : ratio >= 0.4
-        ? '处于六级冲刺关键期！建议每天 20–30 新词，重点用「语境完形」防熟词僻义。'
-        : '建议从第 1 册高频核心词稳步推进，每天 2 组 10 词微课 + 通勤盲听电台。';
+  } else if (!sess.revealed) {
+    // Clean recognition card (Choice or Direct Flash)
+    const choices = seededChoices(w, vocab.words, `${w.id}:${card.reps}:${sess.idx}`);
+    cardBody = `
+      <div class="row-between" style="align-items:flex-start;margin-top:8px">
+        <div>
+          <div class="word-display">${esc(w.w)}</div>
+          <div class="ipa-line">
+            ${w.ipa ? `<span>/${esc(w.ipa)}/</span>` : ''}
+            <span class="badge">${esc(w.pos)}</span>
+          </div>
+        </div>
+        <button class="glass-pill-btn" id="btnStarWord" title="收藏">${card.starred ? '★ 已收藏' : '☆ 收藏'}</button>
+      </div>
 
-      sh.innerHTML = `
-        <div class="card-title" style="margin-bottom:10px">摸底定级报告</div>
-        <div class="grid-2" style="margin-bottom:12px">
-          <div class="detail-block" style="text-align:center">
-            <div class="stat-num" style="color:var(--accent)">~${estCet}</div>
-            <div class="subtle">预估已识六级核心词 / 2,100</div>
-          </div>
-          <div class="detail-block" style="text-align:center">
-            <div class="stat-num" style="color:var(--ok)">~${estTotal}</div>
-            <div class="subtle">预估综合词汇量</div>
+      <div class="row-wrap" style="margin-top:14px">
+        <button class="audio-chip" id="btnPlayNorm">🔊 美式真人</button>
+        <button class="audio-chip" id="btnPlaySlow">0.8x 慢速</button>
+      </div>
+
+      ${sess.quizMode === 'choice' ? `
+        <div class="choice-grid">
+          ${choices.map((c, i) => `
+            <button class="choice-item" data-pick="${esc(c.id)}">
+              <span class="choice-idx">${i + 1}</span>
+              <span>${esc(c.zh)}</span>
+            </button>
+          `).join('')}
+        </div>
+      ` : `
+        <div class="info-well" style="text-align:center;padding:30px 16px;margin-top:20px">
+          <div class="muted">先在脑海里回想中文意思，再点击下方核对</div>
+          <button class="btn btn-primary" id="btnRevealFlash" style="margin-top:16px">查看释义与例句（Space）</button>
+        </div>
+      `}
+
+      <div class="row-between" style="margin-top:16px">
+        <button class="subtle" id="btnDontKnowQuick">不认识，直接看详解（明天必拼）</button>
+        <button class="subtle" id="btnToggleQuizMode">${sess.quizMode === 'choice' ? '切为纯回忆' : '切为四选一'}</button>
+      </div>
+    `;
+  } else {
+    // Revealed full original card
+    const isSpellPass = sess.spellStatus === 'pass';
+    const isSpellPeek = sess.spellStatus === 'peeked';
+    const pickedWrong = sess.selectedId && sess.selectedId !== w.id;
+
+    cardBody = `
+      <div class="row-between" style="align-items:flex-start;margin-top:4px">
+        <div>
+          <div class="word-display" style="margin-top:4px">${esc(w.w)}</div>
+          <div class="ipa-line">
+            ${w.ipa ? `<span>/${esc(w.ipa)}/</span>` : ''}
+            <span class="badge">${esc(w.pos)}</span>
+            <button class="audio-chip" id="btnPlayNorm">🔊 美式真人</button>
+            <button class="audio-chip" id="btnPlaySlow">0.8x</button>
           </div>
         </div>
-        <p style="font-size:14px">${advice}</p>
-        <div class="row-wrap" style="margin-top:14px">
-          <button class="btn btn-primary" id="btnApplyPlace">把勾选的 ${checked.size} 词标为已知并开始学词</button>
-          <button class="btn btn-ghost" id="btnClosePlaceDone">仅保存报告</button>
+        <button class="glass-pill-btn" id="btnStarWord">${card.starred ? '★' : '☆'}</button>
+      </div>
+
+      <div style="margin-top:14px;font-size:19px;font-weight:700">${esc(w.zh)}</div>
+
+      ${isSpellPass ? `<div style="margin-top:10px"><span class="badge badge-ok">✓ 拼写过关！已解除明日必拼锁</span></div>` : ''}
+      ${isSpellPeek ? `<div style="margin-top:10px"><span class="badge badge-bad">已查看答案，该词明天将继续强制拼写</span></div>` : ''}
+      ${sess.selectedId ? `<div style="margin-top:10px"><span class="badge ${pickedWrong ? 'badge-bad' : 'badge-ok'}">${pickedWrong ? '✗ 选错了，建议点「不认识」明天强制拼写巩固' : '✓ 选对了'}</span></div>` : ''}
+
+      ${w.en ? `
+        <div class="info-well">
+          <div class="row-between" style="margin-bottom:6px">
+            <span class="mini-label">美式原创语境例句</span>
+            ${hasSentAudio ? `<button class="audio-chip" style="height:28px;font-size:12px" id="btnPlaySent">🔊 听美式例句</button>` : ''}
+          </div>
+          <div class="sent-en">${highlightTargetInSentence(w.en, w.w)}</div>
+          <div class="sent-cn">${esc(w.cn)}</div>
         </div>
-      `;
-      store.state.placementDone = true;
-      store.save();
-      sh.querySelector('#btnClosePlaceDone')?.addEventListener('click', () => { closeModal(); renderTodayView(); });
-      sh.querySelector('#btnApplyPlace')?.addEventListener('click', () => {
-        for (const id of checked) store.markKnown(id);
-        closeModal();
-        toast(`已跳过 ${checked.size} 个熟练词，开始定制微课`);
-        ctx.study.startSession('mixed');
+      ` : ''}
+
+      ${w.col ? `
+        <div class="info-well">
+          <div class="mini-label">高频实用搭配</div>
+          <div style="font-size:16px;font-weight:650">${esc(w.col)} <span class="muted" style="font-weight:400;margin-left:6px">${esc(w.colCn)}</span></div>
+        </div>
+      ` : ''}
+
+      ${w.mem || w.conf ? `
+        <div class="info-well">
+          ${w.mem ? `<div class="mini-label">巧记 / 词根</div><div style="font-size:14.5px">${esc(w.mem)}</div>` : ''}
+          ${w.conf ? `<div class="mini-label" style="margin-top:${w.mem ? '10px' : '0'}">六级易混辨析</div><div style="font-size:14px;color:var(--warn)">${esc(w.conf)}</div>` : ''}
+        </div>
+      ` : ''}
+
+      ${isSpellPass ? `
+        <button class="btn btn-primary btn-block" id="btnSpellNextPass" style="margin-top:18px">拼写通过，进入下一词（Enter）</button>
+      ` : isSpellPeek ? `
+        <button class="btn btn-glass btn-block" id="btnSpellNextFail" style="margin-top:18px;border-color:var(--bad);color:var(--bad)">记入明日必拼，继续下一词（Enter）</button>
+      ` : `
+        <div class="fsrs-row">
+          <button class="fsrs-btn r1" data-rate="1">
+            <span class="lbl">不认识</span>
+            <span class="ivl">${esc(previews[1])}</span>
+          </button>
+          <button class="fsrs-btn r2" data-rate="2">
+            <span class="lbl">模糊</span>
+            <span class="ivl">${esc(previews[2])}</span>
+          </button>
+          <button class="fsrs-btn r3" data-rate="3">
+            <span class="lbl">记住了</span>
+            <span class="ivl">${esc(previews[3])}</span>
+          </button>
+          <button class="fsrs-btn r4" data-rate="4">
+            <span class="lbl">太简单</span>
+            <span class="ivl">${esc(previews[4])}</span>
+          </button>
+        </div>
+      `}
+    `;
+  }
+
+  el.innerHTML = `
+    <div class="row-between" style="margin-bottom:10px">
+      <div class="row">
+        <button class="glass-pill-btn" id="btnExitSession">← 今日</button>
+        ${kindBadge}
+      </div>
+      <span class="subtle" style="font-family:var(--font-mono)">${sess.idx + 1} / ${sess.queue.length}</span>
+    </div>
+    <div class="study-progress-bar"><div class="study-progress-fill" style="width:${pct}%"></div></div>
+    <section class="glass glass-panel">${cardBody}</section>
+  `;
+
+  // Bind events
+  el.querySelector('#btnExitSession')?.addEventListener('click', () => {
+    audio.stop();
+    sess.active = false;
+    renderToday();
+  });
+
+  el.querySelector('#btnStarWord')?.addEventListener('click', () => {
+    const starred = store.toggleStar(w.id);
+    toast(starred ? `已收藏 ${w.w}` : `已取消收藏 ${w.w}`);
+    renderToday();
+  });
+
+  el.querySelector('#btnPlayNorm')?.addEventListener('click', () => audio.playWord(w, { rate: 1.0 }));
+  el.querySelector('#btnPlaySlow')?.addEventListener('click', () => audio.playWord(w, { rate: 0.8 }));
+  el.querySelector('#btnSpPlay1')?.addEventListener('click', () => audio.playWord(w, { rate: 1.0 }));
+  el.querySelector('#btnSpPlaySlow')?.addEventListener('click', () => audio.playWord(w, { rate: 0.8 }));
+  el.querySelector('#btnPlaySent')?.addEventListener('click', () => audio.playSentence(w));
+
+  el.querySelector('#btnRevealFlash')?.addEventListener('click', () => {
+    sess.revealed = true;
+    renderToday();
+    if (store.state.cfg.autoPlay && hasSentAudio) audio.playSentence(w);
+  });
+
+  el.querySelector('#btnDontKnowQuick')?.addEventListener('click', () => {
+    audio.playError();
+    sess.selectedId = '__none__';
+    sess.revealed = true;
+    renderToday();
+  });
+
+  el.querySelector('#btnToggleQuizMode')?.addEventListener('click', () => {
+    sess.quizMode = sess.quizMode === 'choice' ? 'flash' : 'choice';
+    renderToday();
+  });
+
+  el.querySelectorAll('.choice-item[data-pick]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const picked = btn.dataset.pick;
+      sess.selectedId = picked;
+      if (picked === w.id) {
+        audio.playSuccess();
+        btn.classList.add('ok');
+      } else {
+        audio.playError();
+        btn.classList.add('bad');
+        el.querySelector(`.choice-item[data-pick="${CSS.escape(w.id)}"]`)?.classList.add('ok');
+      }
+      setTimeout(() => {
+        sess.revealed = true;
+        renderToday();
+        if (store.state.cfg.autoPlay && hasSentAudio) audio.playSentence(w);
+      }, 280);
+    });
+  });
+
+  // Spelling handlers
+  const inp = el.querySelector('#inpSpell');
+  if (inp) {
+    inp.focus();
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+    inp.addEventListener('input', e => {
+      audio.playTick();
+      sess.spellVal = e.target.value;
+      sess.spellStatus = null;
+      // Live update slots without losing input focus!
+      const slots = el.querySelectorAll('.spell-slot');
+      const target = w.w;
+      slots.forEach((slot, i) => {
+        const ch = sess.spellVal[i] || '';
+        slot.textContent = ch;
+        slot.className = 'spell-slot' + (i === sess.spellVal.length ? ' cursor' : ch ? ' hit' : '');
       });
+    });
+    inp.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitSpellAttempt(entry, w);
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        audio.playWord(w);
+      }
     });
   }
 
-  openModal('', paint);
-}
-
-function openWordLookupModal(rawWord) {
-  const clean = (rawWord || '').trim().toLowerCase().replace(/^[^a-z]+|[^a-z']+$/g, '');
-  if (!clean) return;
-  // Look up in CET-6 -> Spoken -> Basic DICT
-  const cetHit = cetByWord.get(clean) || cetByWord.get(clean.replace(/(ed|ing|es|s)$/, ''));
-  if (cetHit) return openWordDetailModal(cetHit);
-
-  const spHit = spokenByWord.get(clean);
-  if (spHit) return openWordDetailModal(spHit);
-
-  const dEntry = data.grammar.dict[clean];
-  const html = `
-    <div class="row-between" style="margin-bottom:10px">
-      <div class="word-head" style="font-size:26px;margin:0">${esc(dEntry ? dEntry[0] : clean)}</div>
-      <div class="row">
-        <button class="icon-btn" id="btnLkSpeak">🔊 发音</button>
-        <button class="icon-btn" id="btnLkClose">关闭</button>
-      </div>
-    </div>
-    ${dEntry
-      ? `<div class="subtle" style="font-family:var(--font-mono)">${dEntry[1] ? '/' + esc(dEntry[1]) + '/' : ''} ${esc(dEntry[2] || '')}</div>
-         <div style="margin-top:10px;font-size:17px;font-weight:600">${esc(dEntry[3] || '')}</div>`
-      : `<div class="subtle">本地基础词典未收录该变形词，可直接加入个人生词本。</div>`
+  el.querySelector('#btnSpellCheck')?.addEventListener('click', () => submitSpellAttempt(entry, w));
+  el.querySelector('#btnSpellHint')?.addEventListener('click', () => {
+    const target = w.w;
+    let prefix = '';
+    for (let i = 0; i < target.length; i++) {
+      if ((sess.spellVal[i] || '').toLowerCase() === target[i].toLowerCase()) prefix += target[i];
+      else {
+        prefix += target[i];
+        break;
+      }
     }
-    <div style="margin-top:14px">
-      <button class="btn btn-secondary btn-sm" id="btnLkAddCustom">+ 加入个人生词本</button>
-    </div>
-  `;
-  openModal(html, sh => {
-    sh.querySelector('#btnLkClose')?.addEventListener('click', closeModal);
-    sh.querySelector('#btnLkSpeak')?.addEventListener('click', () => audio.playWord(dEntry ? dEntry[0] : clean));
-    sh.querySelector('#btnLkAddCustom')?.addEventListener('click', () => {
-      const head = dEntry ? dEntry[0] : clean;
-      store.addCustomWord({
-        id: `u:${head}`,
-        w: head,
-        ipa: dEntry?.[1] || '',
-        pos: dEntry?.[2] || 'other',
-        zh: dEntry?.[3] || '自定义生词',
-        full: dEntry ? `${dEntry[2] || ''} ${dEntry[3] || ''}`.trim() : '自定义生词'
-      });
-      toast(`已加入生词本：${head}`);
-      closeModal();
-    });
+    sess.spellVal = prefix;
+    sess.spellStatus = null;
+    renderToday();
+  });
+  el.querySelector('#btnSpellGiveUp')?.addEventListener('click', () => {
+    audio.playError();
+    sess.spellStatus = 'peeked';
+    sess.revealed = true;
+    renderToday();
+  });
+
+  el.querySelector('#btnSpellNextPass')?.addEventListener('click', () => rateCard(RATING.GOOD, true));
+  el.querySelector('#btnSpellNextFail')?.addEventListener('click', () => rateCard(RATING.AGAIN, false));
+
+  el.querySelectorAll('.fsrs-btn[data-rate]').forEach(btn => {
+    btn.addEventListener('click', () => rateCard(Number(btn.dataset.rate), false));
   });
 }
 
-function openWordDetailModal(w) {
+function renderSessionDone(el) {
+  const wrongWords = sess.wrongIds.map(id => wordById.get(id)).filter(Boolean);
+  el.innerHTML = `
+    <section class="glass glass-panel" style="text-align:center;padding:30px 22px">
+      <span class="badge badge-ok" style="margin-bottom:12px">本轮全部完成</span>
+      <div style="font-size:26px;font-weight:750;letter-spacing:-0.02em">做得漂亮！</div>
+      <div class="muted" style="margin-top:6px">
+        本次巩固 ${sess.doneIds.length} 词 · 错词已锁定 ${wrongWords.length} 词明天必拼
+      </div>
+
+      ${wrongWords.length ? `
+        <div class="info-well" style="text-align:left;margin-top:18px">
+          <div class="mini-label">明日将优先弹窗让你拼写的错词</div>
+          <div class="row-wrap" style="margin-top:8px">
+            ${wrongWords.map(w => `<span class="badge badge-bad">${esc(w.w)} · ${esc(w.zh.slice(0, 10))}</span>`).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      <div class="row-wrap" style="justify-content:center;margin-top:22px">
+        <button class="btn btn-primary" id="btnDoneHome">回到今日主页</button>
+        ${wrongWords.length ? `<button class="btn btn-glass" id="btnDoneSpellNow">趁热把错词先拼一遍</button>` : ''}
+      </div>
+    </section>
+  `;
+
+  el.querySelector('#btnDoneHome')?.addEventListener('click', () => {
+    sess.active = false;
+    renderToday();
+  });
+  el.querySelector('#btnDoneSpellNow')?.addEventListener('click', () => {
+    startDailySession('all', wrongWords.map(w => ({ id: w.id, kind: 'spell_lock' })));
+  });
+}
+
+/* ---------- View 2: Wordbook & Wrong-Words Vault ---------- */
+
+function renderBook() {
+  const el = document.getElementById('view-book');
+  if (!el || !vocab.words.length) return;
+
+  const q = bookUi.query.trim().toLowerCase();
+  const totalDays = Math.ceil(vocab.words.length / store.state.cfg.dailyGoal);
+  const now = Date.now();
+
+  let list = [];
+  if (q) {
+    list = vocab.words.filter(w => w.w.toLowerCase().includes(q) || w.zh.toLowerCase().includes(q)).slice(0, 50);
+  } else if (bookUi.sub === 'wrong') {
+    list = vocab.words.filter(w => {
+      const c = store.state.cards[w.id];
+      return c && (isDueForMandatorySpell(c, now) || isScheduledSpellTomorrow(c, now) || c.lapses > 0);
+    });
+  } else if (bookUi.sub === 'star') {
+    list = vocab.words.filter(w => store.state.cards[w.id]?.starred);
+  } else {
+    const perDay = store.state.cfg.dailyGoal;
+    const start = (bookUi.day - 1) * perDay;
+    list = vocab.words.slice(start, start + perDay);
+  }
+
+  el.innerHTML = `
+    <section class="glass glass-panel">
+      <div class="row-between" style="margin-bottom:14px">
+        <div class="seg">
+          <button class="seg-btn ${bookUi.sub === 'days' ? 'active' : ''}" data-bsub="days">按天计划</button>
+          <button class="seg-btn ${bookUi.sub === 'wrong' ? 'active' : ''}" data-bsub="wrong">错词必拼本</button>
+          <button class="seg-btn ${bookUi.sub === 'star' ? 'active' : ''}" data-bsub="star">收藏本</button>
+        </div>
+        ${bookUi.sub === 'wrong' && list.length ? `<button class="btn btn-sm btn-primary" id="btnSpellAllWrong">集中拼写</button>` : ''}
+      </div>
+
+      <input id="inpBookSearch" class="input" placeholder="在 2,345 六级词库中搜索英文或中文…" value="${esc(bookUi.query)}">
+
+      ${!q && bookUi.sub === 'days' ? `
+        <div class="row-between" style="margin-top:12px">
+          <div class="row">
+            <button class="glass-pill-btn" id="btnPrevDay" ${bookUi.day <= 1 ? 'disabled' : ''}>← 上一天</button>
+            <span style="font-weight:650;font-family:var(--font-mono)">Day ${bookUi.day} / ${totalDays}</span>
+            <button class="glass-pill-btn" id="btnNextDay" ${bookUi.day >= totalDays ? 'disabled' : ''}>下一天 →</button>
+          </div>
+          <button class="btn btn-sm btn-glass" id="btnStudyThisDay">背这天</button>
+        </div>
+      ` : ''}
+
+      <div style="margin-top:10px">
+        ${list.length ? list.map(w => {
+          const c = store.state.cards[w.id];
+          const badge = isDueForMandatorySpell(c, now)
+            ? '<span class="badge badge-bad">今日必拼</span>'
+            : isScheduledSpellTomorrow(c, now)
+            ? '<span class="badge badge-warn">明日必拼</span>'
+            : (c && c.state === STATE.REVIEW && c.s >= 7)
+            ? '<span class="badge badge-ok">已牢记</span>'
+            : '';
+          return `
+            <div class="word-row">
+              <div style="min-width:0;cursor:pointer;flex:1" data-open-word="${esc(w.id)}">
+                <div class="row-wrap" style="gap:6px">
+                  <strong style="font-size:17px">${esc(w.w)}</strong>
+                  ${w.ipa ? `<span class="subtle" style="font-family:var(--font-mono)">/${esc(w.ipa)}/</span>` : ''}
+                  ${badge}
+                </div>
+                <div class="muted" style="font-size:13.5px;margin-top:2px">${esc(w.zh)}</div>
+              </div>
+              <button class="audio-chip" data-play-w="${esc(w.id)}" title="美式真人发音">🔊</button>
+            </div>
+          `;
+        }).join('') : `<div class="subtle" style="padding:22px 0;text-align:center">${bookUi.sub === 'wrong' ? '还没有错词，表现很棒' : bookUi.sub === 'star' ? '还没有收藏生词' : '未找到匹配单词'}</div>`}
+      </div>
+    </section>
+  `;
+
+  el.querySelectorAll('[data-bsub]').forEach(b => b.addEventListener('click', () => {
+    bookUi.sub = b.dataset.bsub;
+    bookUi.query = '';
+    renderBook();
+  }));
+  el.querySelector('#inpBookSearch')?.addEventListener('input', e => {
+    bookUi.query = e.target.value;
+    renderBook();
+    const inp = el.querySelector('#inpBookSearch');
+    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+  });
+  el.querySelector('#btnPrevDay')?.addEventListener('click', () => { bookUi.day = Math.max(1, bookUi.day - 1); renderBook(); });
+  el.querySelector('#btnNextDay')?.addEventListener('click', () => { bookUi.day = Math.min(totalDays, bookUi.day + 1); renderBook(); });
+  el.querySelector('#btnStudyThisDay')?.addEventListener('click', () => {
+    startDailySession('all', list.map(w => ({ id: w.id, kind: 'new' })));
+  });
+  el.querySelector('#btnSpellAllWrong')?.addEventListener('click', () => {
+    startDailySession('all', list.slice(0, 20).map(w => ({ id: w.id, kind: 'spell_lock' })));
+  });
+  el.querySelectorAll('[data-play-w]').forEach(b => b.addEventListener('click', () => {
+    const w = wordById.get(b.dataset.playW);
+    if (w) audio.playWord(w);
+  }));
+  el.querySelectorAll('[data-open-word]').forEach(b => b.addEventListener('click', () => {
+    const w = wordById.get(b.dataset.openWord);
+    if (w) openWordModal(w);
+  }));
+}
+
+/* ---------- View 3: Forgetting Curve Analytics & Clean Settings ---------- */
+
+function renderStats() {
+  const el = document.getElementById('view-stats');
+  if (!el || !vocab.words.length) return;
+
+  const cfg = store.state.cfg;
+  const sum = store.getSummary(allIds);
+  const streak = store.getStreak();
+  const forecast = store.getForecast7Days();
+  const maxF = Math.max(5, ...forecast);
+  const heatmap = store.getHeatmap(56);
+  const daysLbl = ['今', '明', '+2', '+3', '+4', '+5', '+6'];
+
+  el.innerHTML = `
+    <section class="glass glass-panel">
+      <div class="row-between" style="margin-bottom:14px">
+        <div style="font-size:16px;font-weight:700">六级词量进度</div>
+        <span class="badge badge-ok">连续坚持 ${streak} 天</span>
+      </div>
+      <div class="grid-3">
+        <div class="stat-tile">
+          <div class="stat-val" style="color:var(--ok)">${sum.mastered}</div>
+          <div class="stat-lbl">已牢记</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-val" style="color:var(--accent)">${sum.learning}</div>
+          <div class="stat-lbl">巩固中</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-val">${sum.unseen}</div>
+          <div class="stat-lbl">未解锁</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="glass glass-panel">
+      <div class="row-between">
+        <div style="font-size:15px;font-weight:700">未来 7 天遗忘曲线复习量</div>
+        <span class="subtle">FSRS-5 留存率 ${Math.round(cfg.retention * 100)}%</span>
+      </div>
+      <div class="bar-chart">
+        ${forecast.map((v, i) => `
+          <div class="bar-col">
+            <span class="subtle" style="font-family:var(--font-mono)">${v}</span>
+            <div class="bar-fill" style="height:${Math.max(5, Math.round((v / maxF) * 72))}px"></div>
+            <span class="subtle">${daysLbl[i]}</span>
+          </div>
+        `).join('')}
+      </div>
+    </section>
+
+    <section class="glass glass-panel">
+      <div class="row-between">
+        <div style="font-size:15px;font-weight:700">近 8 周打卡热力图</div>
+        <span class="subtle">共 56 天</span>
+      </div>
+      <div class="heatmap">
+        ${heatmap.map(c => `<div class="hm-cell ${c.lv ? 'l' + c.lv : ''}" title="${c.key}：复习 ${c.n} 词"></div>`).join('')}
+      </div>
+    </section>
+
+    <section class="glass glass-panel">
+      <div style="font-size:15px;font-weight:700;margin-bottom:8px">背词偏好与备份</div>
+
+      <div class="setting-row">
+        <span>动态玻璃主题</span>
+        <div class="seg">
+          ${THEMES.map(t => `<button class="seg-btn ${cfg.theme === t.id ? 'active' : ''}" data-set-theme="${t.id}">${t.name}</button>`).join('')}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span>每日固定新词</span>
+        <div class="seg">
+          ${[30, 32, 35].map(n => `<button class="seg-btn ${cfg.dailyGoal === n ? 'active' : ''}" data-set-goal="${n}">${n}</button>`).join('')}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span>遗忘曲线目标留存率</span>
+        <div class="seg">
+          ${[0.85, 0.90, 0.93].map(r => `<button class="seg-btn ${Math.abs(cfg.retention - r) < 0.005 ? 'active' : ''}" data-set-ret="${r}">${Math.round(r * 100)}%</button>`).join('')}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span>美式发音语速</span>
+        <div class="seg">
+          ${[0.8, 1.0].map(r => `<button class="seg-btn ${Math.abs(cfg.rate - r) < 0.05 ? 'active' : ''}" data-set-rate="${r}">${r}x</button>`).join('')}
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <span>拼写按键轻音效</span>
+        <input type="checkbox" id="chkKeySound" ${cfg.keySound ? 'checked' : ''}>
+      </div>
+
+      <div class="row-wrap" style="margin-top:14px">
+        <button class="btn btn-glass btn-sm" id="btnExport">导出进度备份</button>
+        <label class="btn btn-glass btn-sm" style="cursor:pointer">
+          导入备份恢复
+          <input type="file" id="inpImport" accept=".json,application/json" style="display:none">
+        </label>
+      </div>
+    </section>
+  `;
+
+  el.querySelectorAll('[data-set-theme]').forEach(b => b.addEventListener('click', () => {
+    store.updateCfg({ theme: b.dataset.setTheme });
+    applyTheme();
+    renderStats();
+  }));
+  el.querySelectorAll('[data-set-goal]').forEach(b => b.addEventListener('click', () => {
+    store.updateCfg({ dailyGoal: Number(b.dataset.setGoal) });
+    renderStats();
+  }));
+  el.querySelectorAll('[data-set-ret]').forEach(b => b.addEventListener('click', () => {
+    store.updateCfg({ retention: Number(b.dataset.setRet) });
+    renderStats();
+  }));
+  el.querySelectorAll('[data-set-rate]').forEach(b => b.addEventListener('click', () => {
+    store.updateCfg({ rate: Number(b.dataset.setRate) });
+    renderStats();
+  }));
+  el.querySelector('#chkKeySound')?.addEventListener('change', e => {
+    store.updateCfg({ keySound: e.target.checked });
+  });
+  el.querySelector('#btnExport')?.addEventListener('click', () => {
+    const blob = new Blob([store.exportJSON()], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `lexis-v2-backup-${todayKey()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast('学习进度已导出');
+  });
+  el.querySelector('#inpImport')?.addEventListener('change', async e => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    try {
+      store.importJSON(await f.text());
+      toast('学习进度已恢复');
+      renderStats();
+    } catch (err) {
+      toast('导入失败：' + err.message);
+    }
+  });
+}
+
+/* ---------- Modals: Word Detail & Quick Search ---------- */
+
+function openWordModal(w) {
+  const c = store.getCard(w.id);
+  const hasSent = audio.hasSentenceAudio(w);
   const html = `
     <div class="row-between" style="margin-bottom:8px">
       <div>
-        <div class="word-head" style="font-size:28px;margin:0">${esc(w.w)}</div>
-        <div class="subtle" style="font-family:var(--font-mono)">${w.ipa ? '/' + esc(w.ipa) + '/' : ''} ${esc(w.pos || '')}</div>
+        <div style="font-size:28px;font-weight:750;letter-spacing:-0.02em">${esc(w.w)}</div>
+        <div class="ipa-line">${w.ipa ? `/${esc(w.ipa)}/` : ''} <span class="badge">${esc(w.pos)}</span></div>
       </div>
       <div class="row">
-        <button class="icon-btn" id="btnWdPlay">🔊</button>
-        <button class="icon-btn" id="btnWdClose">关闭</button>
+        <button class="audio-chip" id="btnMWPlay">🔊 美式</button>
+        <button class="glass-pill-btn" id="btnMWClose">关闭</button>
       </div>
     </div>
-    <div style="font-size:17px;font-weight:650;margin-top:8px">${esc(w.full || w.zh)}</div>
-    ${w.col ? `<div class="detail-block" style="margin-top:12px"><div class="detail-label">高频搭配</div><div><strong>${esc(w.col)}</strong> — ${esc(w.colZh || '')}</div></div>` : ''}
-    ${w.etym || w.tip ? `<div class="detail-block" style="margin-top:10px"><div class="detail-label">${w.etym ? '词根助记' : '地道提示'}</div><div>${esc(w.etym || w.tip)}</div></div>` : ''}
-    ${w.sen ? `
-      <div class="sentence-box" style="margin-top:10px">
-        <div class="row-between" style="margin-bottom:4px">
-          <span class="subtle">原声语境</span>
-          <button class="btn-ghost btn-sm" id="btnWdSent">🔊 听原句</button>
+    <div style="font-size:18px;font-weight:650;margin-top:8px">${esc(w.zh)}</div>
+    ${w.en ? `
+      <div class="info-well">
+        <div class="row-between" style="margin-bottom:5px">
+          <span class="mini-label">原创美式例句</span>
+          ${hasSent ? `<button class="audio-chip" style="height:28px;font-size:12px" id="btnMWSent">🔊 听例句</button>` : ''}
         </div>
-        <div class="sentence-en" style="font-size:17px">${renderConnectedSentenceHtml(w.sen, w.sf || w.w, store.state.cfg.showLens)}</div>
-        <div class="sentence-zh">${esc(w.szh || '')}</div>
+        <div class="sent-en" style="font-size:17px">${highlightTargetInSentence(w.en, w.w)}</div>
+        <div class="sent-cn">${esc(w.cn)}</div>
       </div>
     ` : ''}
-    <div class="row-wrap" style="margin-top:14px">
-      <button class="btn btn-primary btn-sm" id="btnWdStudy">立即加入学词</button>
-      <button class="btn btn-secondary btn-sm" id="btnWdSpeakLab">去跟读打分</button>
+    ${w.col ? `<div class="info-well"><div class="mini-label">高频搭配</div><strong>${esc(w.col)}</strong> <span class="muted">${esc(w.colCn)}</span></div>` : ''}
+    ${w.mem ? `<div class="info-well"><div class="mini-label">巧记</div><div>${esc(w.mem)}</div></div>` : ''}
+    ${w.conf ? `<div class="info-well"><div class="mini-label">易混辨析</div><div style="color:var(--warn)">${esc(w.conf)}</div></div>` : ''}
+    <div class="row-wrap" style="margin-top:16px">
+      <button class="btn btn-primary btn-sm" id="btnMWSpell">立刻拼写这个词</button>
+      <button class="btn btn-glass btn-sm" id="btnMWStar">${c.starred ? '★ 取消收藏' : '☆ 收藏'}</button>
     </div>
   `;
   openModal(html, sh => {
-    sh.querySelector('#btnWdClose')?.addEventListener('click', closeModal);
-    sh.querySelector('#btnWdPlay')?.addEventListener('click', () => audio.playWord(w));
-    sh.querySelector('#btnWdSent')?.addEventListener('click', () => audio.playSentence(w));
-    sh.querySelector('#btnWdStudy')?.addEventListener('click', () => { closeModal(); ctx.study.startSession('mixed', [w.id]); });
-    sh.querySelector('#btnWdSpeakLab')?.addEventListener('click', () => { closeModal(); ctx.speak.openWithWord(w.id); });
+    sh.querySelector('#btnMWClose')?.addEventListener('click', closeModal);
+    sh.querySelector('#btnMWPlay')?.addEventListener('click', () => audio.playWord(w));
+    sh.querySelector('#btnMWSent')?.addEventListener('click', () => audio.playSentence(w));
+    sh.querySelector('#btnMWStar')?.addEventListener('click', () => {
+      const s = store.toggleStar(w.id);
+      toast(s ? '已收藏' : '已取消收藏');
+      openWordModal(w);
+    });
+    sh.querySelector('#btnMWSpell')?.addEventListener('click', () => {
+      closeModal();
+      startDailySession('all', [{ id: w.id, kind: 'spell_lock' }]);
+    });
   });
 }
 
-function openGrammarModal(gramTuple) {
-  const [, surface, lemma, title, note, code] = gramTuple;
-  const card = data.grammar.gram[code];
+function openQuickSearch() {
   const html = `
     <div class="row-between" style="margin-bottom:10px">
-      <div>
-        <span class="pill pill-info">${esc(code || '语法')}</span>
-        <div class="card-title" style="margin-top:6px">${esc(title || card?.t || '词形与语法解析')}</div>
-      </div>
-      <button class="icon-btn" id="btnGrClose">关闭</button>
+      <div style="font-size:16px;font-weight:700">快速查词</div>
+      <button class="glass-pill-btn" id="btnQSClose">关闭</button>
     </div>
-    <div class="detail-block">
-      <div class="detail-label">本句精准拆解（${esc(lemma)} → ${esc(surface)}）</div>
-      <div>${esc(note)}</div>
-    </div>
-    ${card ? `
-      <div class="detail-block" style="margin-top:10px">
-        <div class="detail-label">核心规则</div>
-        <div>${esc(card.rule)}</div>
-        ${card.trap ? `<div style="margin-top:8px;color:var(--bad);font-size:13.5px"><strong>常见雷区：</strong>${esc(card.trap)}</div>` : ''}
-      </div>
-    ` : ''}
+    <input id="inpQS" class="input" placeholder="输入英文或中文释义…">
+    <div id="qsList" style="margin-top:10px"></div>
   `;
   openModal(html, sh => {
-    sh.querySelector('#btnGrClose')?.addEventListener('click', closeModal);
-  });
-}
-
-function openQuickSearchModal() {
-  const html = `
-    <div class="row-between" style="margin-bottom:10px">
-      <div class="card-title">全库极速查词（6,626 词 + 基础词典）</div>
-      <button class="icon-btn" id="btnQsClose">关闭</button>
-    </div>
-    <input id="inpQs" class="input" placeholder="输入英文单词或中文关键词…" autofocus>
-    <div id="qsResults" style="margin-top:10px"></div>
-  `;
-  openModal(html, sh => {
-    sh.querySelector('#btnQsClose')?.addEventListener('click', closeModal);
-    const inp = sh.querySelector('#inpQs');
-    const out = sh.querySelector('#qsResults');
-    const paintRes = () => {
-      const q = inp.value.trim();
-      if (!q) { out.innerHTML = '<div class="subtle">支持按英文前缀、词根或中文意思搜索。</div>'; return; }
-      const hits = ctx.searchAllWords(q, 12);
+    sh.querySelector('#btnQSClose')?.addEventListener('click', closeModal);
+    const inp = sh.querySelector('#inpQS');
+    const out = sh.querySelector('#qsList');
+    const paint = () => {
+      const q = inp.value.trim().toLowerCase();
+      if (!q) { out.innerHTML = '<div class="subtle">支持搜索 2,345 个六级核心词汇</div>'; return; }
+      const hits = vocab.words.filter(w => w.w.toLowerCase().includes(q) || w.zh.toLowerCase().includes(q)).slice(0, 12);
       out.innerHTML = hits.length
         ? hits.map(w => `
             <div class="word-row" style="cursor:pointer" data-qs-id="${esc(w.id)}">
-              <div>
-                <strong style="font-family:var(--font-serif);font-size:16px">${esc(w.w)}</strong>
-                <span class="subtle" style="margin-left:6px">${esc(w.full || w.zh)}</span>
-              </div>
-              <span class="pill">${w.id.startsWith('c:') ? '六级' : '口语'}</span>
+              <div><strong>${esc(w.w)}</strong> <span class="muted" style="margin-left:6px">${esc(w.zh)}</span></div>
+              <span class="subtle">Day ${w.day}</span>
             </div>
           `).join('')
-        : '<div class="subtle">未找到匹配词条</div>';
+        : '<div class="subtle">未找到匹配词汇</div>';
       out.querySelectorAll('[data-qs-id]').forEach(row => row.addEventListener('click', () => {
-        const w = ctx.getWordById(row.dataset.qsId);
-        if (w) openWordDetailModal(w);
+        const w = wordById.get(row.dataset.qsId);
+        if (w) openWordModal(w);
       }));
     };
-    inp.addEventListener('input', paintRes);
-    paintRes();
+    inp.addEventListener('input', paint);
+    paint();
     setTimeout(() => inp.focus(), 40);
   });
 }
 
-function openSettingsModal() {
-  const cfg = store.state.cfg;
-  const prov = AI_PROVIDERS[cfg.aiProvider] || AI_PROVIDERS.qwen;
-  const html = `
-    <div class="row-between" style="margin-bottom:12px">
-      <div class="card-title">偏好设置、AI 外教与数据备份</div>
-      <button class="icon-btn" id="btnSetClose">关闭</button>
-    </div>
+/* ---------- Keyboard Shortcuts ---------- */
 
-    <div class="setting-row">
-      <span>六级考试日期</span>
-      <input type="date" id="setExamDate" class="input" style="width:auto" value="${esc(cfg.examDate)}">
-    </div>
-    <div class="setting-row">
-      <span>每组微课词数</span>
-      <select id="setSessionSize" class="select" style="width:auto">
-        ${[8, 10, 15, 20].map(n => `<option value="${n}" ${cfg.sessionSize === n ? 'selected' : ''}>${n} 词 / 组</option>`).join('')}
-      </select>
-    </div>
-    <div class="setting-row">
-      <span>FSRS-5 目标记忆保留率</span>
-      <select id="setRetention" class="select" style="width:auto">
-        ${[0.85, 0.90, 0.93, 0.95].map(r => `<option value="${r}" ${Math.abs(cfg.retention - r) < 0.005 ? 'selected' : ''}>${Math.round(r * 100)}%${r === 0.9 ? '（推荐）' : ''}</option>`).join('')}
-      </select>
-    </div>
-    <div class="setting-row">
-      <span>默认发音口音</span>
-      <select id="setAccent" class="select" style="width:auto">
-        <option value="us" ${cfg.accent === 'us' ? 'selected' : ''}>美式发音（含六级真人库）</option>
-        <option value="uk" ${cfg.accent === 'uk' ? 'selected' : ''}>英式发音</option>
-      </select>
-    </div>
-    <div class="setting-row">
-      <span>自动连读/弱读标尺</span>
-      <input type="checkbox" id="setLens" ${cfg.showLens ? 'checked' : ''}>
-    </div>
+function handleKeyDown(e) {
+  if (isModalOpen()) {
+    if (e.key === 'Escape') closeModal();
+    return;
+  }
+  if (activeTab !== 'today' || !sess.active) return;
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
 
-    <div class="detail-block" style="margin-top:14px">
-      <div class="detail-label">可选 · 连接 AI 外教（解锁动态新例句 & 口语地道升级）</div>
-      <div class="subtle" style="margin-bottom:8px">密钥仅保存在你当前浏览器的本地存储中，绝不上传至任何第三方服务器。不填也能离线使用全部核心背词与跟读功能。</div>
-      <select id="setAiProv" class="select" style="margin-bottom:8px">
-        ${Object.entries(AI_PROVIDERS).map(([k, p]) => `<option value="${k}" ${cfg.aiProvider === k ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
-      </select>
-      <input id="setAiKey" type="password" class="input" placeholder="粘贴你的 API Key（${esc(prov.hint)}）" value="${esc(cfg.aiKeys[cfg.aiProvider] || '')}" autocomplete="off">
-      <div id="customAiBox" style="margin-top:8px;display:${cfg.aiProvider === 'custom' ? 'grid' : 'none'};gap:8px">
-        <input id="setAiBase" class="input" placeholder="Base URL（例如 https://api.example.com/v1）" value="${esc(cfg.aiBase || '')}">
-        <input id="setAiModel" class="input" placeholder="模型名（例如 qwen-plus / gpt-4.1-mini）" value="${esc(cfg.aiModel || '')}">
-      </div>
-    </div>
+  const entry = currentEntry();
+  if (!entry) return;
+  const w = wordById.get(entry.id);
+  if (!w) return;
 
-    <div class="detail-block" style="margin-top:14px">
-      <div class="detail-label">数据主权 · 学习进度备份与恢复</div>
-      <div class="row-wrap" style="margin-top:8px">
-        <button class="btn btn-secondary btn-sm" id="btnExportJson">导出 JSON 备份</button>
-        <label class="btn btn-secondary btn-sm" style="cursor:pointer">
-          导入备份恢复
-          <input type="file" id="inpImportJson" accept=".json,application/json" style="display:none">
-        </label>
-      </div>
-    </div>
-
-    <button class="btn btn-primary btn-block" id="btnSaveSettings" style="margin-top:16px">保存设置</button>
-  `;
-
-  openModal(html, sh => {
-    sh.querySelector('#btnSetClose')?.addEventListener('click', closeModal);
-    const provSel = sh.querySelector('#setAiProv');
-    const keyInp = sh.querySelector('#setAiKey');
-    const customBox = sh.querySelector('#customAiBox');
-    provSel?.addEventListener('change', () => {
-      const p = provSel.value;
-      keyInp.value = store.state.cfg.aiKeys[p] || '';
-      customBox.style.display = p === 'custom' ? 'grid' : 'none';
-    });
-
-    sh.querySelector('#btnSaveSettings')?.addEventListener('click', () => {
-      const aiProvider = provSel.value;
-      store.updateCfg({
-        examDate: sh.querySelector('#setExamDate').value || cfg.examDate,
-        sessionSize: Number(sh.querySelector('#setSessionSize').value) || 10,
-        retention: Number(sh.querySelector('#setRetention').value) || 0.9,
-        accent: sh.querySelector('#setAccent').value || 'us',
-        showLens: sh.querySelector('#setLens').checked,
-        aiProvider,
-        aiBase: sh.querySelector('#setAiBase')?.value.trim() || '',
-        aiModel: sh.querySelector('#setAiModel')?.value.trim() || ''
-      });
-      store.setAiKey(aiProvider, keyInp.value);
-      closeModal();
-      toast('设置已保存');
-      switchTab(activeTab);
-    });
-
-    sh.querySelector('#btnExportJson')?.addEventListener('click', () => {
-      const blob = new Blob([store.exportJSON()], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `lexis-backup-${todayKey()}.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-      toast('学习档案已导出（不含 API 密钥）');
-    });
-
-    sh.querySelector('#inpImportJson')?.addEventListener('change', async e => {
-      const f = e.target.files?.[0];
-      if (!f) return;
-      try {
-        const text = await f.text();
-        store.importJSON(text);
-        toast('备份已成功恢复！');
-        closeModal();
-        switchTab(activeTab);
-      } catch (err) {
-        toast('导入失败：' + err.message);
-      }
-    });
-  });
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (!sess.revealed) {
+      sess.revealed = true;
+      renderToday();
+    } else {
+      audio.playWord(w);
+    }
+  } else if (e.key === 'Enter' && sess.revealed) {
+    if (sess.spellStatus === 'pass') rateCard(RATING.GOOD, true);
+    else if (sess.spellStatus === 'peeked') rateCard(RATING.AGAIN, false);
+  } else if (['1', '2', '3', '4'].includes(e.key)) {
+    const n = Number(e.key);
+    if (sess.revealed && !sess.spellStatus) {
+      rateCard(n, false);
+    } else if (!sess.revealed) {
+      document.querySelectorAll('#view-today .choice-item')[n - 1]?.click();
+    }
+  } else if (e.key === 'r' || e.key === 'R') {
+    audio.playWord(w);
+  }
 }
 
-/* ---------- Bootstrapping ---------- */
+/* ---------- Boot ---------- */
 
 async function boot() {
   applyTheme();
+  wireGlassPointerSheen();
 
-  // Global navigation & topbar buttons
-  document.querySelectorAll('[data-tab]').forEach(btn => {
+  document.querySelectorAll('.dock-btn[data-tab]').forEach(btn => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
-  document.getElementById('btnThemeToggle')?.addEventListener('click', () => {
-    store.updateCfg({ theme: store.state.cfg.theme === 'ink' ? 'paper' : 'ink' });
+  document.getElementById('btnCycleTheme')?.addEventListener('click', () => {
+    const idx = THEMES.findIndex(t => t.id === store.state.cfg.theme);
+    const next = THEMES[(idx + 1) % THEMES.length];
+    store.updateCfg({ theme: next.id });
     applyTheme();
+    if (activeTab === 'stats') renderStats();
   });
-  document.getElementById('btnQuickSearch')?.addEventListener('click', openQuickSearchModal);
-  document.getElementById('btnOpenSettings')?.addEventListener('click', openSettingsModal);
+  document.getElementById('btnQuickSearch')?.addEventListener('click', openQuickSearch);
   document.getElementById('modalBackdrop')?.addEventListener('click', e => {
     if (e.target.id === 'modalBackdrop') closeModal();
   });
-  window.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && ctx.isModalOpen()) return closeModal();
-    ctx.study.handleKeyDown(e);
-  });
+  window.addEventListener('keydown', handleKeyDown);
 
-  // Load corpora in parallel
   try {
-    const [cetRes, spRes, grRes] = await Promise.all([
-      fetch('./data/cet6.json').then(r => r.json()),
-      fetch('./data/spoken.json').then(r => r.json()),
-      fetch('./data/grammar.json').then(r => r.json())
+    const [vData, mData] = await Promise.all([
+      fetch('./data/vocab.json').then(r => r.json()),
+      fetch('./data/audio_manifest.json').then(r => r.json()).catch(() => ({ keys: [] }))
     ]);
-
-    data.cet6 = cetRes;
-    data.spoken = spRes;
-    data.grammar = grRes;
-    ctx.lookupMaps.dictMap = grRes.dict || {};
-
-    // Hydrate CET-6 words with their chapter sentence & grammar annotations
-    for (const w of data.cet6.words) {
-      const ch = data.cet6.chapters[w.ci];
-      if (ch) {
-        w.t = ch.t;
-        w.te = ch.e;
-        const sObj = ch.s[w.si];
-        if (sObj) {
-          w.sen = sObj.en;
-          w.szh = sObj.zh;
-          w.gram = sObj.g || [];
-        }
-      }
-      wordById.set(w.id, w);
-      cetByWord.set(w.w.toLowerCase(), w);
-    }
-
-    for (const w of data.spoken.words) {
-      wordById.set(w.id, w);
-      const low = w.w.toLowerCase();
-      if (!spokenByWord.has(low)) spokenByWord.set(low, w);
-    }
+    vocab = vData;
+    wordById = new Map(vocab.words.map(w => [w.id, w]));
+    allIds = vocab.words.map(w => w.id);
+    audio.setManifest(mData.keys || []);
+    audio.detectLocalProxy();
 
     document.getElementById('bootLoader')?.remove();
     switchTab('today');
 
-    // Register Service Worker for offline PWA support
     if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
       navigator.serviceWorker.register('./sw.js').catch(() => {});
     }
   } catch (err) {
     const loader = document.getElementById('bootLoader');
     if (loader) {
-      loader.innerHTML = `<div class="card-title" style="color:var(--bad)">词库装载失败</div><div class="subtle" style="margin-top:8px">${esc(err.message)}</div>`;
+      loader.innerHTML = `<div style="color:var(--bad);font-weight:700">词库载入失败</div><div class="subtle" style="margin-top:8px">${esc(err.message)}</div>`;
     }
   }
 }

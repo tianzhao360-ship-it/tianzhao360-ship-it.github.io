@@ -1,13 +1,13 @@
 {
   "id": "/lexis/",
-  "name": "活词 Lexis — 六级与口语双引擎",
+  "name": "活词 Lexis — 纯粹六级背词",
   "short_name": "活词",
-  "description": "用 FSRS-5、四维反作弊语境与口语激活把六级词变成说得出的活词",
+  "description": "动态液态玻璃界面 · 每日固定30-35词 · FSRS-5遗忘曲线与错词次日强制拼写 · 美式真人发声",
   "start_url": "/lexis/",
   "scope": "/lexis/",
   "display": "standalone",
-  "background_color": "#F6F1E7",
-  "theme_color": "#F6F1E7",
+  "background_color": "#070B14",
+  "theme_color": "#070B14",
   "orientation": "portrait",
   "icons": [
     { "src": "/lexis/icon-180.png", "sizes": "180x180", "type": "image/png" },
