@@ -1,9 +1,9 @@
-/* 静读 · 主应用逻辑 v1.1.0 */
+/* 静读 · 主应用逻辑 v1.1.1 */
 (function () {
   'use strict';
 
-  const APP_VERSION = 'v1.1.0';
-  const CACHE_NAME = 'jingdu-v2';
+  const APP_VERSION = 'v1.1.1';
+  const CACHE_NAME = 'jingdu-v3';
   const STORE_KEY = 'jingdu_state_v1';
   const TALK_STORE_KEY = 'talk.v1';
   const MX_BOOK_ID = 'maoxuan-7';
@@ -2394,8 +2394,30 @@
     }
   }
 
+  /* ---------- 一次性 #hash 本地安全导入密钥（不经服务器，导入后即清空地址栏） ---------- */
+  function consumeHashConfig() {
+    const rawHash = (window.location.hash || '').replace(/^#/, '');
+    if (!rawHash) return false;
+    const params = new URLSearchParams(rawHash);
+    const ak = cleanApiKey(params.get('ak') || '');
+    if (!ak || !ak.startsWith('sk-')) return false;
+    S.cfg.aliKey = ak;
+    S.cfg.ttsMode = 'auto';
+    const rt = params.get('rt');
+    if (rt && ALI_ROOTS.includes(rt)) S.cfg.aliRoot = rt;
+    else S.cfg.aliRoot = '';
+    saveState();
+    try {
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+    } catch (_) {
+      window.location.hash = '';
+    }
+    return true;
+  }
+
   /* ---------- 启动初始化 ---------- */
   async function init() {
+    const justImportedKey = consumeHashConfig();
     applyVisualSettings();
     bindEvents();
     registerSW();
@@ -2406,6 +2428,9 @@
       toast('目录加载失败，请检查网络或刷新重试');
     }
     renderShelf();
+    if (justImportedKey) {
+      toast('已自动配好真人朗读！现在点开文章即可听自然人声', 4000);
+    }
   }
 
   init();
